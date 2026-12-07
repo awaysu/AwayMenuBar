@@ -32,8 +32,17 @@ const ID_EDIT: i32 = 104;
 const ID_REMOVE: i32 = 105;
 const ID_UP: i32 = 106;
 const ID_DOWN: i32 = 107;
+const ID_MOVE: i32 = 108;
 /// 右側按鈕由上到下的順序
-const SIDE_BUTTONS: [i32; 6] = [ID_ADD_CAT, ID_ADD_ITEM, ID_EDIT, ID_REMOVE, ID_UP, ID_DOWN];
+const SIDE_BUTTONS: [i32; 7] = [
+    ID_ADD_CAT,
+    ID_ADD_ITEM,
+    ID_EDIT,
+    ID_MOVE,
+    ID_REMOVE,
+    ID_UP,
+    ID_DOWN,
+];
 
 // TreeView（自行定義，避免依賴 crate 版本間的型別差異）
 const TVM_DELETEITEM: u32 = 0x1101;
@@ -44,8 +53,21 @@ const TVM_SELECTITEM: u32 = 0x110B;
 const TVM_SETITEMHEIGHT: u32 = 0x111B;
 const TVM_INSERTITEMW: u32 = 0x1132;
 const TVM_GETITEMW: u32 = 0x113E;
+const TVM_SETITEMW: u32 = 0x113F;
 const TVGN_ROOT: usize = 0;
 const TVGN_NEXT: usize = 1;
+const TVGN_CHILD: usize = 4;
+const TVS_CHECKBOXES: u32 = 0x0100;
+/// 勾選框的狀態圖示：0 = 不顯示、1 = 未勾、2 = 已勾（放在 state 的 bit 12～15）
+const TVIS_STATEIMAGEMASK: u32 = 0xF000;
+const CHECK_NONE: u32 = 0 << 12;
+const CHECK_OFF: u32 = 1 << 12;
+const CHECK_ON: u32 = 2 << 12;
+const TVN_ITEMCHANGEDW: u32 = -419i32 as u32;
+const NM_CLICK: u32 = -2i32 as u32;
+const TVN_KEYDOWN: u32 = -412i32 as u32;
+/// 勾選狀態可能在通知之後才改變：稍後再更新按鈕
+const WM_UPDATE_BUTTONS: u32 = WM_APP + 20;
 const TVGN_CARET: usize = 9;
 const TVE_EXPAND: usize = 2;
 const TVIF_TEXT: u32 = 0x01;
@@ -95,6 +117,16 @@ struct NmHdr {
     hwnd_from: HWND,
     id_from: usize,
     code: u32,
+}
+
+#[repr(C)]
+struct NmTvItemChange {
+    hdr: NmHdr,
+    changed: u32,
+    h_item: isize,
+    state_new: u32,
+    state_old: u32,
+    lparam: isize,
 }
 
 /// 樹狀結構中的選取：(類別索引, 項目索引)
@@ -156,18 +188,25 @@ unsafe fn create_controls(hwnd: HWND) {
         font,
     );
     SendMessageW(tree, TVM_SETITEMHEIGHT, scale(24, dpi) as usize, 0);
+    if kind == Kind::Programs {
+        // 程式項目前面有勾選框（複選後一次移動 / 移除）。
+        // 依文件說明，這個樣式要在建立後、加入項目前用 SetWindowLong 設定。
+        let style = GetWindowLongPtrW(tree, GWL_STYLE);
+        SetWindowLongPtrW(tree, GWL_STYLE, style | TVS_CHECKBOXES as isize);
+    }
     let labels = [
         (ID_ADD_CAT, t("＋ 新增類別", "＋ Add category")),
         (ID_ADD_ITEM, t("＋ 新增程式…", "＋ Add program…")),
         (ID_EDIT, t("編輯…", "Edit…")),
+        (ID_MOVE, t("移動到…", "Move to…")),
         (ID_REMOVE, t("移除", "Remove")),
         (ID_UP, t("↑ 上移", "↑ Move up")),
         (ID_DOWN, t("↓ 下移", "↓ Move down")),
         (ID_CANCEL, t("關閉", "Close")),
     ];
     for (id, text) in labels {
-        // 文件類別就是一個資料夾，沒有「新增項目」
-        if id == ID_ADD_ITEM && kind == Kind::Documents {
+        // 文件類別就是一個資料夾，沒有「新增項目」，也沒有項目可以移動
+        if (id == ID_ADD_ITEM || id == ID_MOVE) && kind == Kind::Documents {
             continue;
         }
         ctl(hwnd, "BUTTON", text, WS_TABSTOP, 0, 0, 0, 0, 0, id, font);
@@ -209,12 +248,22 @@ unsafe fn layout(hwnd: HWND) {
 
 // ───────────────────────── TreeView ─────────────────────────
 
-unsafe fn tree_insert(tree: HWND, parent: isize, text: &str, image: i32, lparam: isize) -> isize {
+/// `check`：勾選框的狀態（CHECK_NONE = 類別列不顯示勾選框）
+unsafe fn tree_insert(
+    tree: HWND,
+    parent: isize,
+    text: &str,
+    image: i32,
+    lparam: isize,
+    check: u32,
+) -> isize {
     let mut text_w = w(text);
     let mut ins: TvInsert = zeroed();
     ins.parent = parent;
     ins.insert_after = TVI_LAST;
-    ins.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+    ins.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_STATE;
+    ins.item.state = check;
+    ins.item.state_mask = TVIS_STATEIMAGEMASK;
     ins.item.text = text_w.as_mut_ptr();
     ins.item.image = image;
     ins.item.selected_image = image;
@@ -271,7 +320,7 @@ unsafe fn refresh(hwnd: HWND, sel: Option<Sel>, expanded: &[bool]) {
             }
             Kind::Documents => format!("{}  —  {}", c.label(), c.folder),
         };
-        let hc = tree_insert(tree, TVI_ROOT, &label, folder, encode((ci, None)));
+        let hc = tree_insert(tree, TVI_ROOT, &label, folder, encode((ci, None)), CHECK_NONE);
         let items: &[Item] = if kind == Kind::Programs {
             &c.items
         } else {
@@ -279,7 +328,14 @@ unsafe fn refresh(hwnd: HWND, sel: Option<Sel>, expanded: &[bool]) {
         };
         for (ii, it) in items.iter().enumerate() {
             let image = add_image(&expand_env(it.icon_source()));
-            let hi = tree_insert(tree, hc, &it.name, image, encode((ci, Some(ii))));
+            let hi = tree_insert(
+                tree,
+                hc,
+                &it.name,
+                image,
+                encode((ci, Some(ii))),
+                CHECK_OFF,
+            );
             if sel == Some((ci, Some(ii))) {
                 sel_handle = hi;
             }
@@ -327,9 +383,67 @@ unsafe fn read_expanded(hwnd: HWND) -> Vec<bool> {
     out
 }
 
+/// 勾選框的狀態（CHECK_NONE / CHECK_OFF / CHECK_ON）
+unsafe fn check_state(tree: HWND, handle: isize) -> u32 {
+    let mut it: TvItem = zeroed();
+    it.mask = TVIF_STATE;
+    it.state_mask = TVIS_STATEIMAGEMASK;
+    it.h_item = handle;
+    SendMessageW(tree, TVM_GETITEMW, 0, &mut it as *mut TvItem as isize);
+    it.state & TVIS_STATEIMAGEMASK
+}
+
+/// 所有打勾的程式項目：(類別索引, 項目索引)，依樹的順序
+unsafe fn checked(hwnd: HWND) -> Vec<(usize, usize)> {
+    let tree = GetDlgItem(hwnd, ID_TREE);
+    let mut out = Vec::new();
+    let mut hc = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT, 0);
+    while hc != 0 {
+        let mut hi = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD, hc);
+        while hi != 0 {
+            if check_state(tree, hi) == CHECK_ON {
+                if let (ci, Some(ii)) = decode(tree_item(tree, hi).lparam) {
+                    out.push((ci, ii));
+                }
+            }
+            hi = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT, hi);
+        }
+        hc = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT, hc);
+    }
+    out
+}
+
+/// 移動 / 移除的對象：有打勾的就是所有打勾的項目，否則是目前選取的那一個程式
+unsafe fn targets(hwnd: HWND) -> Vec<(usize, usize)> {
+    let marked = checked(hwnd);
+    if !marked.is_empty() {
+        return marked;
+    }
+    match selection(hwnd) {
+        Some((ci, Some(ii))) => vec![(ci, ii)],
+        _ => Vec::new(),
+    }
+}
+
+/// 類別列不該有勾選框（按空白鍵可能讓它冒出來）：發現了就拿掉
+unsafe fn on_item_changed(hwnd: HWND, change: &NmTvItemChange) {
+    let tree = GetDlgItem(hwnd, ID_TREE);
+    let is_category = decode(change.lparam).1.is_none();
+    if is_category && change.state_new & TVIS_STATEIMAGEMASK != CHECK_NONE {
+        let mut it: TvItem = zeroed();
+        it.mask = TVIF_STATE;
+        it.h_item = change.h_item;
+        it.state = CHECK_NONE;
+        it.state_mask = TVIS_STATEIMAGEMASK;
+        SendMessageW(tree, TVM_SETITEMW, 0, &it as *const TvItem as isize);
+    }
+    update_buttons(hwnd);
+}
+
 /// 依選取狀態啟用 / 停用右側按鈕
 unsafe fn update_buttons(hwnd: HWND) {
     let sel = selection(hwnd);
+    let has_targets = !targets(hwnd).is_empty();
     let (cat_count, item_count) = app(|a| {
         let cats = a.cfg.cats(a.editor_kind);
         (
@@ -347,7 +461,8 @@ unsafe fn update_buttons(hwnd: HWND) {
         (ID_ADD_CAT, cat_count < MAX_CATEGORIES),
         (ID_ADD_ITEM, sel.is_some() && item_count < MAX_ITEMS),
         (ID_EDIT, sel.is_some()),
-        (ID_REMOVE, sel.is_some()),
+        (ID_MOVE, has_targets && cat_count > 1),
+        (ID_REMOVE, sel.is_some() || has_targets),
         (ID_UP, can_up),
         (ID_DOWN, can_down),
     ];
@@ -418,6 +533,96 @@ unsafe fn add_item(hwnd: HWND, expanded: &mut [bool]) {
     refresh(hwnd, Some((ci, Some(ii))), expanded);
 }
 
+/// 把打勾（或選取）的程式移到另一個自訂類別：在「移動到…」按鈕下方列出類別讓使用者選
+unsafe fn move_items(hwnd: HWND, targets: &[(usize, usize)], expanded: &mut [bool]) {
+    if targets.is_empty() {
+        return;
+    }
+    let names: Vec<String> = app(|a| {
+        a.cfg
+            .cats(a.editor_kind)
+            .iter()
+            .map(|c| c.label())
+            .collect()
+    });
+    // 全部來自同一個類別時，清單裡不列那個類別
+    let only_source = targets
+        .iter()
+        .all(|&(ci, _)| ci == targets[0].0)
+        .then_some(targets[0].0);
+    let menu = CreatePopupMenu();
+    for (j, name) in names.iter().enumerate() {
+        if only_source != Some(j) {
+            AppendMenuW(menu, MF_STRING, j + 1, w(name).as_ptr());
+        }
+    }
+    let mut rc: RECT = zeroed();
+    GetWindowRect(GetDlgItem(hwnd, ID_MOVE), &mut rc);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+        rc.left,
+        rc.bottom,
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    if cmd <= 0 {
+        return;
+    }
+    let to = cmd as usize - 1;
+    // 已經在目標類別裡的不用動；目標已有同一個程式的只從原類別移除；
+    // 放不下全部就整批不動
+    let moved = edit_cats(|cats| {
+        if to >= cats.len() {
+            return None;
+        }
+        let mut sources: Vec<(usize, usize)> = targets
+            .iter()
+            .copied()
+            .filter(|&(ci, ii)| ci != to && ci < cats.len() && ii < cats[ci].items.len())
+            .collect();
+        if sources.is_empty() {
+            return None;
+        }
+        let mut incoming: Vec<Item> = Vec::new();
+        for &(ci, ii) in &sources {
+            let item = &cats[ci].items[ii];
+            let present = cats[to].items.iter().chain(&incoming).any(|i| i.same_target(item));
+            if !present {
+                incoming.push(item.clone());
+            }
+        }
+        if cats[to].items.len() + incoming.len() > MAX_ITEMS {
+            return Some(Err(()));
+        }
+        // 移過去之後要選取的：第一個搬動的程式在目標類別裡的位置
+        let first = cats[sources[0].0].items[sources[0].1].clone();
+        cats[to].items.extend(incoming);
+        // 從後面往前刪，前面的索引才不會跑掉
+        sources.sort_unstable_by(|a, b| b.cmp(a));
+        for (ci, ii) in sources {
+            cats[ci].items.remove(ii);
+        }
+        let pos = cats[to].items.iter().position(|i| i.same_target(&first));
+        Some(Ok(pos))
+    });
+    match moved {
+        Some(Ok(pos)) => {
+            if let Some(e) = expanded.get_mut(to) {
+                *e = true;
+            }
+            refresh(hwnd, Some((to, pos)), expanded);
+        }
+        Some(Err(())) => {
+            let text = t("這個類別已經滿了。", "This category is full.");
+            msg_box(hwnd, text, MB_ICONWARNING);
+        }
+        None => {}
+    }
+}
+
 unsafe fn command(hwnd: HWND, id: i32) {
     if id == ID_CANCEL {
         DestroyWindow(hwnd);
@@ -456,6 +661,35 @@ unsafe fn command(hwnd: HWND, id: i32) {
             refresh(hwnd, Some((ci, None)), &expanded);
         }
         ID_ADD_ITEM => add_item(hwnd, &mut expanded),
+        ID_MOVE => move_items(hwnd, &targets(hwnd), &mut expanded),
+        // 有打勾的程式：一次移除全部打勾的
+        ID_REMOVE if !checked(hwnd).is_empty() => {
+            let mut marked = checked(hwnd);
+            let text = if is_english() {
+                format!("Remove the {} checked item(s)?", marked.len())
+            } else {
+                format!("確定要移除勾選的 {} 個項目嗎？", marked.len())
+            };
+            if msg_box(hwnd, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+                return;
+            }
+            let first = marked[0];
+            marked.sort_unstable_by(|a, b| b.cmp(a));
+            let len = edit_cats(|cats| {
+                for &(ci, ii) in &marked {
+                    if ii < cats[ci].items.len() {
+                        cats[ci].items.remove(ii);
+                    }
+                }
+                cats[first.0].items.len()
+            });
+            let ci = first.0;
+            refresh(
+                hwnd,
+                Some((ci, (len > 0).then(|| first.1.min(len - 1)))),
+                &expanded,
+            );
+        }
         ID_EDIT => match sel {
             Some((ci, None)) => {
                 let (name, folder) = app(|a| {
@@ -599,6 +833,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             layout(hwnd);
             0
         }
+        WM_UPDATE_BUTTONS => {
+            update_buttons(hwnd);
+            0
+        }
         WM_GETMINMAXINFO => {
             let dpi = app(|a| a.dpi);
             let mmi = &mut *(lp as *mut MINMAXINFO);
@@ -617,6 +855,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if hdr.id_from == ID_TREE as usize && !REFRESHING.with(|r| r.get()) {
                 match hdr.code {
                     TVN_SELCHANGEDW => update_buttons(hwnd),
+                    TVN_ITEMCHANGEDW => on_item_changed(hwnd, &*(lp as *const NmTvItemChange)),
+                    // 勾選框是在這些通知之後才切換的：稍後再看一次
+                    NM_CLICK | TVN_KEYDOWN => {
+                        PostMessageW(hwnd, WM_UPDATE_BUTTONS, 0, 0);
+                    }
                     // 在項目上按兩下 = 編輯（類別按兩下維持展開/收合）
                     // 文件類別沒有子項目，按兩下類別就是編輯
                     NM_DBLCLK => {
