@@ -34,7 +34,9 @@ Windows 11 的桌面快速啟動列：一條永遠在最上層的小工具列，
 cargo build --release
 ```
 
-產生 `target\release\AwayMenuBar.exe`，單一執行檔、不需安裝。
+產生 `target\release\AwayMenuBar.exe`（單一執行檔，可直接執行）。
+
+安裝檔用 Inno Setup 6 製作：`powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1`，輸出在 `dist\`。
 
 程式以純 Win32（`windows-sys`）寫成，沒有使用 GUI 框架；選單、工具列都是自繪（GDI / GDI+）。
 
