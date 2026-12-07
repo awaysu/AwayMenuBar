@@ -485,6 +485,38 @@ pub unsafe fn add_item_to(owner: HWND, target: Option<usize>, item: Item) {
     }
 }
 
+/// 把程式從第 `from` 個程式自訂類別移到第 `to` 個
+pub unsafe fn move_item(owner: HWND, from: usize, to: usize, item: Item) {
+    let moved = app(|a| {
+        let progs = &mut a.cfg.programs;
+        if from == to || from >= progs.len() || to >= progs.len() {
+            return false;
+        }
+        let exists = progs[to].items.iter().any(|i| i.same_target(&item));
+        if !exists && progs[to].items.len() >= MAX_ITEMS {
+            return false;
+        }
+        if !exists {
+            progs[to].items.push(item.clone());
+        }
+        // 只移走一筆（同一類別裡若有重複的，保留其他的）
+        if let Some(pos) = progs[from].items.iter().position(|i| i.same_target(&item)) {
+            progs[from].items.remove(pos);
+        }
+        a.cfg.save();
+        true
+    });
+    if !moved {
+        let text = t("這個類別已經滿了。", "This category is full.");
+        msg_box(owner, text, MB_ICONWARNING);
+        return;
+    }
+    let editor = app(|a| a.editor);
+    if !editor.is_null() {
+        DestroyWindow(editor);
+    }
+}
+
 /// `button`：這個選單是哪一顆按鈕開的
 pub unsafe fn on_menu_action(hwnd: HWND, button: i32, action: MenuAction) {
     let cmd = match action {
@@ -496,6 +528,7 @@ pub unsafe fn on_menu_action(hwnd: HWND, button: i32, action: MenuAction) {
             return launch(hwnd, &item);
         }
         MenuAction::AddTo(target, item) => return add_item_to(hwnd, target, item),
+        MenuAction::MoveTo(from, to, item) => return move_item(hwnd, from, to, item),
         MenuAction::RemoveFrequent(item) => {
             app(|a| a.cfg.remove_frequent(&item));
             return open_menu(hwnd, BTN_FREQUENT); // 重新顯示更新後的常用列

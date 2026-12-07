@@ -274,6 +274,14 @@ impl Config {
         self.save();
     }
 
+    /// 在常用列上拖曳換位置後：`order` 是常用列目前的順序，前 `keep` 個變成手動加入
+    /// （固定在這些位置），其後的仍依使用次數補上。
+    pub fn reorder_frequent(&mut self, order: Vec<Item>, keep: usize) {
+        let keep = keep.max(self.pinned.len()).min(order.len());
+        self.pinned = order.into_iter().take(keep).collect();
+        self.save();
+    }
+
     /// 從「常用」移除（手動加入的與使用次數紀錄都清掉）
     pub fn remove_frequent(&mut self, item: &Item) {
         self.pinned.retain(|i| !i.same_target(item));

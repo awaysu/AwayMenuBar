@@ -12,7 +12,7 @@ use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -60,7 +60,16 @@ pub enum MenuAction {
     Command(Command),
     /// 把程式加入「常用」(None) 或第 n 個程式自訂類別
     AddTo(Option<usize>, Item),
+    /// 把程式從第 from 個程式自訂類別移到第 to 個
+    MoveTo(usize, usize, Item),
     RemoveFrequent(Item),
+}
+
+/// 常用列上按住圖示：還沒拖動前記下起點，拖動後記下來源與目前的目標格
+#[derive(Clone, Copy)]
+enum DockDrag {
+    Pressed { item: usize, x: i32 },
+    Moving { from: usize, to: usize },
 }
 
 /// 一層選單
@@ -81,9 +90,29 @@ struct Level {
     scroll: i32,
     content_h: i32,
     view_h: i32,
+    /// 常用列的拖曳換位置
+    drag: Option<DockDrag>,
 }
 
 impl Level {
+    /// 常用列上可拖曳的程式格數（排在最前面，後面是空格與「搜尋程式」）
+    fn dock_launch_count(&self) -> usize {
+        self.items
+            .iter()
+            .take_while(|i| matches!(i.kind, MenuItemKind::Launch(_)))
+            .count()
+    }
+
+    /// 拖曳中：第 j 格要畫第幾個項目
+    fn display_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        if let Some(DockDrag::Moving { from, to }) = self.drag {
+            let v = order.remove(from);
+            order.insert(to, v);
+        }
+        order
+    }
+
     fn max_scroll(&self) -> i32 {
         (self.content_h - self.view_h).max(0)
     }
@@ -363,6 +392,7 @@ unsafe fn build_level(owner: HWND, items: Rc<Vec<MenuItem>>, place: Place, dock:
         scroll: 0,
         content_h,
         view_h,
+        drag: None,
     }
 }
 
@@ -519,6 +549,10 @@ unsafe fn activate(idx: usize, item: usize) {
             MenuItemKind::AddTo(cat, it) => {
                 Some((s.owner, What::Action(MenuAction::AddTo(*cat, it.clone()))))
             }
+            MenuItemKind::MoveTo { from, to, item } => Some((
+                s.owner,
+                What::Action(MenuAction::MoveTo(*from, *to, item.clone())),
+            )),
             MenuItemKind::RemoveFrequent(it) => Some((
                 s.owner,
                 What::Action(MenuAction::RemoveFrequent(it.clone())),
@@ -691,9 +725,16 @@ unsafe fn paint(hwnd: HWND) {
             l.scroll,
             l.max_scroll(),
             l.dock,
+            l.display_order(),
+            match l.drag {
+                Some(DockDrag::Moving { to, .. }) => Some(to),
+                _ => None,
+            },
         )
     });
-    let Some((items, texts, rows, hot, child, scroll, max_scroll, dock)) = snapshot else {
+    let Some((items, texts, rows, hot, child, scroll, max_scroll, dock, order, drop_slot)) =
+        snapshot
+    else {
         EndPaint(hwnd, &ps);
         return;
     };
@@ -711,8 +752,14 @@ unsafe fn paint(hwnd: HWND) {
         let (top, cell_h) = (s(DOCK_PAD), height - s(DOCK_PAD) * 2);
         {
             let g = Gfx::new(buf.dc);
-            for (i, item) in items.iter().enumerate() {
-                let (x, cw) = rows[i];
+            for (slot, &i) in order.iter().enumerate() {
+                let item = &items[i];
+                let (x, cw) = rows[slot];
+                // 拖曳中只標示放下的位置
+                let highlighted = match drop_slot {
+                    Some(d) => d == slot,
+                    None => hot == Some(i) || child == Some(i),
+                };
                 if !item.enabled() {
                     let inset = s(7) as f32;
                     g.stroke_round(
@@ -724,7 +771,7 @@ unsafe fn paint(hwnd: HWND) {
                         (m.dpi as f32 / 96.0).max(1.0),
                         t.separator,
                     );
-                } else if hot == Some(i) || child == Some(i) {
+                } else if highlighted {
                     g.fill_round(
                         x as f32,
                         top as f32,
@@ -737,10 +784,11 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
         let icon_px = s(DOCK_ICON);
-        for (i, item) in items.iter().enumerate() {
+        for (slot, &i) in order.iter().enumerate() {
+            let item = &items[i];
             if let MenuIcon::Glyph(glyph) = &item.icon {
                 // 搜尋格：字型圖示置中
-                let (x, cw) = rows[i];
+                let (x, cw) = rows[slot];
                 let cell = RECT {
                     left: x,
                     top,
@@ -752,7 +800,7 @@ unsafe fn paint(hwnd: HWND) {
             if let MenuIcon::Shell(path) = &item.icon {
                 let icon = icon_cache::get(path, true);
                 if !icon.is_null() {
-                    let (x, cw) = rows[i];
+                    let (x, cw) = rows[slot];
                     let (ix, iy) = (x + (cw - icon_px) / 2, top + (cell_h - icon_px) / 2);
                     DrawIconEx(
                         buf.dc,
@@ -1085,6 +1133,112 @@ unsafe fn on_timer(hwnd: HWND, id: usize) {
     }
 }
 
+// ───────────────────────── 常用列拖曳換位置 ─────────────────────────
+
+/// 常用列按下左鍵：按在程式圖示上就開始追蹤（還不算拖曳，放開時仍是一般點擊）
+unsafe fn dock_press(hwnd: HWND, x: i32) {
+    let zone = metrics().zone;
+    let pressed = with_level(hwnd, |_, l| {
+        if !l.dock {
+            return false;
+        }
+        match hit_test(l, x, zone) {
+            Hit::Item(i) if i < l.dock_launch_count() => {
+                l.drag = Some(DockDrag::Pressed { item: i, x });
+                true
+            }
+            _ => false,
+        }
+    });
+    if pressed == Some(true) {
+        SetCapture(hwnd);
+    }
+}
+
+/// 拖曳中的滑鼠移動。回傳 true = 已處理（不做一般的 hover）
+unsafe fn dock_move(hwnd: HWND, x: i32) -> bool {
+    let dpi = metrics().dpi;
+    let stride = scale(DOCK_CELL, dpi) + scale(DOCK_GAP, dpi);
+    let pad = scale(DOCK_PAD, dpi);
+    let threshold = GetSystemMetrics(SM_CXDRAG).max(2);
+    let result = with_level(hwnd, |idx, l| {
+        let n = l.dock_launch_count();
+        let slot = |x: i32| ((x - pad).div_euclid(stride)).clamp(0, n as i32 - 1) as usize;
+        match l.drag {
+            Some(DockDrag::Pressed { item, x: x0 }) if (x - x0).abs() >= threshold => {
+                l.drag = Some(DockDrag::Moving {
+                    from: item,
+                    to: slot(x),
+                });
+                Some((idx, true, true))
+            }
+            Some(DockDrag::Moving { from, to }) => {
+                let new_to = slot(x);
+                l.drag = Some(DockDrag::Moving { from, to: new_to });
+                Some((idx, new_to != to, false))
+            }
+            _ => None,
+        }
+    })
+    .flatten();
+    let Some((idx, changed, started)) = result else {
+        return false;
+    };
+    if started {
+        // 開始拖曳：收起右鍵小選單與 Tooltip
+        KillTimer(hwnd, TIMER_SUBMENU);
+        KillTimer(hwnd, TIMER_TIP);
+        hide_tip();
+        close_from(idx + 1);
+    }
+    if changed {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    true
+}
+
+/// 放開左鍵。回傳 true = 這是一次拖曳（已處理），false = 當成一般點擊
+unsafe fn dock_release(hwnd: HWND) -> bool {
+    // 先取出拖曳狀態再 ReleaseCapture（它會送 WM_CAPTURECHANGED）
+    let drag = with_level(hwnd, |_, l| l.drag.take()).flatten();
+    if drag.is_some() && GetCapture() == hwnd {
+        ReleaseCapture();
+    }
+    let Some(DockDrag::Moving { from, to }) = drag else {
+        return false;
+    };
+    if from != to {
+        // 選單上的順序直接換好，不必重開
+        let committed = with_level(hwnd, |_, l| {
+            let items = Rc::get_mut(&mut l.items)?;
+            let it = items.remove(from);
+            items.insert(to, it);
+            let texts = Rc::make_mut(&mut l.texts);
+            let tx = texts.remove(from);
+            texts.insert(to, tx);
+            let tr = l.truncated.remove(from);
+            l.truncated.insert(to, tr);
+            l.hot = Some(to);
+            let order: Vec<Item> = l
+                .items
+                .iter()
+                .filter_map(|i| match &i.kind {
+                    MenuItemKind::Launch(it) => Some(it.clone()),
+                    _ => None,
+                })
+                .collect();
+            Some(order)
+        })
+        .flatten();
+        match committed {
+            Some(order) => app(|a| a.cfg.reorder_frequent(order, from.max(to) + 1)),
+            None => close_all(), // 不太可能：選單內容正被其他地方借用
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
+    true
+}
+
 /// 滑鼠訊息的主軸座標：直向選單取 y，橫向的常用列取 x
 fn main_axis(hwnd: HWND, lp: LPARAM) -> i32 {
     let dock = with_level(hwnd, |_, l| l.dock) == Some(true);
@@ -1101,7 +1255,21 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         WM_MOUSEMOVE => {
-            on_mouse_move(hwnd, main_axis(hwnd, lp));
+            let pos = main_axis(hwnd, lp);
+            if !dock_move(hwnd, pos) {
+                on_mouse_move(hwnd, pos);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            dock_press(hwnd, main_axis(hwnd, lp));
+            0
+        }
+        WM_CAPTURECHANGED => {
+            // 拖曳被打斷（例如切換視窗）：取消，回到原本的順序
+            if lp as HWND != hwnd && with_level(hwnd, |_, l| l.drag.take()).flatten().is_some() {
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_RBUTTONUP => {
@@ -1123,6 +1291,9 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         WM_LBUTTONUP => {
+            if dock_release(hwnd) {
+                return 0;
+            }
             let y = main_axis(hwnd, lp);
             let zone = metrics().zone;
             if let Some((idx, Hit::Item(i))) =

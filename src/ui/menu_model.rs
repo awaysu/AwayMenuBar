@@ -35,6 +35,8 @@ pub enum MenuItemKind {
     Submenu(Rc<Vec<MenuItem>>),
     /// 把程式加入「常用」(None) 或第 n 個程式自訂類別
     AddTo(Option<usize>, Item),
+    /// 把程式從第 from 個程式自訂類別移到第 to 個
+    MoveTo { from: usize, to: usize, item: Item },
     /// 從「常用」移除
     RemoveFrequent(Item),
     Separator,
@@ -61,6 +63,8 @@ pub enum Context {
     None,
     /// 內建程式類別裡的項目：可加入常用 / 自訂類別
     Add,
+    /// 第 n 個程式自訂類別裡的項目：可加入常用 / 移到其他自訂類別
+    Custom(usize),
     /// 常用列上的項目：可移除
     Frequent,
 }
@@ -161,23 +165,28 @@ fn from_nodes(nodes: Vec<Node>, context: Context) -> Vec<MenuItem> {
 
 /// 程式 / 文件選單：自訂類別、分隔線、內建類別
 pub fn category_menu(kind: Kind) -> Vec<MenuItem> {
-    let customs: Vec<Node> = app(|a| a.cfg.cats(kind).clone())
-        .into_iter()
-        .map(|c| {
-            if kind == Kind::Documents && !c.folder.is_empty() {
-                // 文件類別 = 一個資料夾：列出「開啟資料夾」＋最近修改的檔案
-                return builtin::folder_node(c.label(), expand_env(&c.folder));
-            }
-            Node::Sub(
-                c.label(),
-                None,
-                c.items.into_iter().map(Node::Item).collect(),
-            )
-        })
-        .collect();
+    let cats = app(|a| a.cfg.cats(kind).clone());
     let mut menu = Vec::new();
-    if !customs.is_empty() {
-        menu = from_nodes(customs, Context::None);
+    for (i, c) in cats.into_iter().enumerate() {
+        if kind == Kind::Documents && !c.folder.is_empty() {
+            // 文件類別 = 一個資料夾：列出「開啟資料夾」＋最近修改的檔案
+            let node = builtin::folder_node(c.label(), expand_env(&c.folder));
+            menu.extend(from_nodes(vec![node], Context::None));
+            continue;
+        }
+        // 程式自訂類別的項目可用右鍵加入常用 / 移到其他自訂類別
+        let context = match kind {
+            Kind::Programs => Context::Custom(i),
+            Kind::Documents => Context::None,
+        };
+        let node = Node::Sub(
+            c.label(),
+            None,
+            c.items.into_iter().map(Node::Item).collect(),
+        );
+        menu.extend(from_nodes(vec![node], context));
+    }
+    if !menu.is_empty() {
         menu.push(MenuItem::separator());
     }
     menu.extend(match kind {
@@ -240,6 +249,10 @@ pub fn context_menu(item: &Item, context: Context) -> Vec<MenuItem> {
             MenuItemKind::RemoveFrequent(item.clone()),
         )];
     }
+    let source = match context {
+        Context::Custom(ci) => Some(ci),
+        _ => None,
+    };
     let mut menu = vec![
         entry(
             t("加入常用", "Add to Frequent"),
@@ -247,19 +260,34 @@ pub fn context_menu(item: &Item, context: Context) -> Vec<MenuItem> {
             MenuItemKind::AddTo(None, item.clone()),
         ),
         MenuItem::separator(),
-        disabled(t("加入自訂類別：", "Add to category:")),
+        disabled(if source.is_some() {
+            t("移動到自訂類別：", "Move to category:")
+        } else {
+            t("加入自訂類別：", "Add to category:")
+        }),
     ];
     let folder = expand_env("%SystemRoot%");
     let names: Vec<String> = app(|a| a.cfg.programs.iter().map(|c| c.label()).collect());
+    let mut any = false;
     for (i, name) in names.iter().enumerate() {
-        menu.push(entry(
-            name,
-            MenuIcon::Shell(folder.clone()),
-            MenuItemKind::AddTo(Some(i), item.clone()),
-        ));
+        let kind = match source {
+            Some(from) if from == i => continue, // 自己所在的類別
+            Some(from) => MenuItemKind::MoveTo {
+                from,
+                to: i,
+                item: item.clone(),
+            },
+            None => MenuItemKind::AddTo(Some(i), item.clone()),
+        };
+        menu.push(entry(name, MenuIcon::Shell(folder.clone()), kind));
+        any = true;
     }
-    if names.is_empty() {
-        menu.push(disabled(t("（沒有自訂類別）", "(no custom categories)")));
+    if !any {
+        menu.push(disabled(if source.is_some() {
+            t("（沒有其他自訂類別）", "(no other categories)")
+        } else {
+            t("（沒有自訂類別）", "(no custom categories)")
+        }));
     }
     menu
 }
