@@ -31,6 +31,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 前景視窗改變（由 WinEvent hook 轉送）
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 10;
 const TIMER_TOPMOST: usize = 1;
+/// 在工作列上時，前景視窗改變後的短時間密集檢查（工作列被啟用後會在幾百毫秒內把自己拉到最上層）
+const TIMER_RAISE: usize = 2;
+const RAISE_INTERVAL_MS: u32 = 30;
+const RAISE_TICKS: u32 = 25;
 /// 放在工作列上時的高度（96 DPI）＝ Windows 11 工作列的高度
 const TASKBAR_HEIGHT: i32 = 48;
 
@@ -89,6 +93,8 @@ pub struct ToolbarState {
     pressed: Option<i32>,
     tracking: bool,
     drag: Option<Drag>,
+    /// TIMER_RAISE 還要再檢查幾次
+    raise_ticks: u32,
 }
 
 fn button_label(i: usize) -> &'static str {
@@ -725,6 +731,32 @@ unsafe fn ensure_on_screen(hwnd: HWND) {
     }
 }
 
+/// 在工作列上：被工作列蓋住就拉回最上層；也補回可能被別的程式拿掉的「置頂」屬性
+unsafe fn raise_over_taskbar(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+    if covered_by_taskbar(hwnd) {
+        // 已經是最上層視窗時 HWND_TOPMOST 不會改變順序，要用 HWND_TOP 才會移到最前面
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+    }
+}
+
+/// 前景視窗改變後：立即檢查一次，接著約 0.75 秒內密集檢查
+unsafe fn start_raise_burst(hwnd: HWND) {
+    raise_over_taskbar(hwnd);
+    app(|a| a.toolbar.raise_ticks = RAISE_TICKS);
+    SetTimer(hwnd, TIMER_RAISE, RAISE_INTERVAL_MS, None);
+}
+
+/// Explorer 重新啟動時廣播的訊息
+fn taskbar_created_msg() -> u32 {
+    use std::sync::OnceLock;
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w("TaskbarCreated").as_ptr()) })
+}
+
 unsafe fn keep_topmost(hwnd: HWND) {
     if popup_menu::open_button().is_none() {
         SetWindowPos(
@@ -848,19 +880,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_FOREGROUND_CHANGED => {
             // 使用者切到別的視窗：收起選單，並確保工具列仍在最上層
             popup_menu::close_all();
-            keep_topmost(hwnd);
+            if app(|a| a.cfg.on_taskbar()) {
+                // 點工作列 / 開關開始功能表後，工作列會蓋到我們上面：立刻拉回，不等低頻計時器
+                start_raise_burst(hwnd);
+            } else {
+                keep_topmost(hwnd);
+            }
             0
         }
         WM_TIMER => {
+            let on_taskbar = app(|a| a.cfg.on_taskbar());
             if wp == TIMER_TOPMOST {
-                if !app(|a| a.cfg.on_taskbar()) {
+                if on_taskbar {
+                    raise_over_taskbar(hwnd);
+                } else {
                     keep_topmost(hwnd);
-                } else if covered_by_taskbar(hwnd) {
-                    // 工作列被點擊後跑到我們上面：拉回最上層
-                    // 已經是最上層視窗時 HWND_TOPMOST 不會改變順序，要用 HWND_TOP 才會移到最前面
-                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                    SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
                 }
+            } else if wp == TIMER_RAISE {
+                let left = app(|a| {
+                    a.toolbar.raise_ticks = a.toolbar.raise_ticks.saturating_sub(1);
+                    a.toolbar.raise_ticks
+                });
+                if on_taskbar {
+                    raise_over_taskbar(hwnd);
+                }
+                if left == 0 || !on_taskbar {
+                    KillTimer(hwnd, TIMER_RAISE);
+                }
+            }
+            0
+        }
+        m if m == taskbar_created_msg() => {
+            // Explorer 重新啟動：工作列是新的視窗，位置與 Z 順序都要重新來過
+            place(hwnd);
+            if app(|a| a.cfg.on_taskbar()) {
+                start_raise_burst(hwnd);
             }
             0
         }
