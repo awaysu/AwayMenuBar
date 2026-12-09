@@ -1,6 +1,6 @@
 [package]
 name = "AwayMenuBar"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 description = "Windows 11 標題列快速啟動列"
 build = "build.rs"

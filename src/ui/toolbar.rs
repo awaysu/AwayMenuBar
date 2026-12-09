@@ -247,12 +247,6 @@ fn default_pos(width: i32, dpi: i32) -> (i32, i32) {
     )
 }
 
-/// 主工作列的位置
-unsafe fn taskbar_rect() -> Option<RECT> {
-    let tray = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
-    (!tray.is_null()).then(|| window_rect(tray))
-}
-
 /// 依「位置」設定把工具列貼到螢幕頂端（標題列）或工作列上；左右位置與寬度不變
 unsafe fn place(hwnd: HWND) {
     let (dpi, on_taskbar) = app(|a| (a.dpi, a.cfg.on_taskbar()));
@@ -261,16 +255,20 @@ unsafe fn place(hwnd: HWND) {
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mut mi);
-    let screen = mi.rcMonitor;
-    let (y, left, right) = match taskbar_rect().filter(|_| on_taskbar) {
-        Some(tb) => (
-            tb.top + (tb.bottom - tb.top - height) / 2,
-            tb.left,
-            tb.right,
-        ),
-        None if on_taskbar => (screen.bottom - height, screen.left, screen.right),
-        None => (screen.top, screen.left, screen.right),
+    let (screen, work) = (mi.rcMonitor, mi.rcWork);
+    // 工作列的位置用「螢幕 − 工作區域」推算，不讀工作列視窗當下的座標：
+    // Explorer 重新啟動的滑入動畫、隱藏中的工作列，視窗座標都可能在螢幕外，照抄會讓工具列跟著消失
+    let y = if !on_taskbar {
+        screen.top
+    } else if work.bottom < screen.bottom {
+        work.bottom + (screen.bottom - work.bottom - height) / 2 // 工作列在下方（一般情況）
+    } else if work.top > screen.top {
+        screen.top + (work.top - screen.top - height) / 2 // 工作列在上方
+    } else {
+        screen.bottom - height // 自動隱藏：貼齊螢幕底端
     };
+    let y = y.min(screen.bottom - height).max(screen.top);
+    let (left, right) = (screen.left, screen.right);
     let x = wr.left.min(right - width).max(left);
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     // 在工作列上時，工作列被點擊後會蓋過來：改用較密的檢查把自己拉回最上層
