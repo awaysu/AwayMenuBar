@@ -1,6 +1,6 @@
 [package]
 name = "AwayMenuBar"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 description = "Windows 11 標題列快速啟動列"
 build = "build.rs"
@@ -34,6 +34,7 @@ features = [
 
 [build-dependencies]
 embed-manifest = "1"
+winresource = "0.1"
 
 [profile.release]
 opt-level = "s"
