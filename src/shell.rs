@@ -230,6 +230,16 @@ pub fn pick_program(owner: HWND) -> Option<String> {
     )
 }
 
+/// 「新增檔案」用的檔案挑選：任何檔案
+pub fn pick_document(owner: HWND) -> Option<String> {
+    pick_file(
+        owner,
+        t("選擇檔案", "Choose a file"),
+        t("所有檔案 (*.*)\0*.*\0", "All files (*.*)\0*.*\0"),
+        None,
+    )
+}
+
 // ───────────── 啟動 ─────────────
 
 pub unsafe fn launch(owner: HWND, item: &Item) {

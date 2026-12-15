@@ -58,10 +58,10 @@ const GLYPH_CHECK: &str = "\u{E73E}";
 pub enum MenuAction {
     Launch(Item),
     Command(Command),
-    /// 把程式加入「常用」(None) 或第 n 個程式自訂類別
-    AddTo(Option<usize>, Item),
-    /// 把程式從第 from 個程式自訂類別移到第 to 個
-    MoveTo(usize, usize, Item),
+    AddToFrequent(Item),
+    AddToPrograms(Item),
+    /// 從程式選單的連結移除
+    RemoveLink(Item),
     RemoveFrequent(Item),
 }
 
@@ -462,7 +462,7 @@ unsafe fn open_child(idx: usize, item: usize, select_first: bool) {
     }
 }
 
-/// 滑鼠右鍵：在可加入的程式項目旁開一個「加入到自訂類別」的小選單
+/// 滑鼠右鍵：在可加入的程式項目旁開一個「加入常用 / 程式選單」的小選單
 unsafe fn open_context(idx: usize, item: usize) {
     let target = with(|s| {
         let it = s.levels.get(idx)?.items.get(item)?;
@@ -546,12 +546,17 @@ unsafe fn activate(idx: usize, item: usize) {
                 Some((s.owner, What::Action(MenuAction::Launch(it.clone()))))
             }
             MenuItemKind::Command(c) => Some((s.owner, What::Action(MenuAction::Command(*c)))),
-            MenuItemKind::AddTo(cat, it) => {
-                Some((s.owner, What::Action(MenuAction::AddTo(*cat, it.clone()))))
-            }
-            MenuItemKind::MoveTo { from, to, item } => Some((
+            MenuItemKind::AddToFrequent(it) => Some((
                 s.owner,
-                What::Action(MenuAction::MoveTo(*from, *to, item.clone())),
+                What::Action(MenuAction::AddToFrequent(it.clone())),
+            )),
+            MenuItemKind::AddToPrograms(it) => Some((
+                s.owner,
+                What::Action(MenuAction::AddToPrograms(it.clone())),
+            )),
+            MenuItemKind::RemoveLink(it) => Some((
+                s.owner,
+                What::Action(MenuAction::RemoveLink(it.clone())),
             )),
             MenuItemKind::RemoveFrequent(it) => Some((
                 s.owner,
@@ -564,9 +569,8 @@ unsafe fn activate(idx: usize, item: usize) {
     match what {
         Some((_, What::Submenu)) => open_child(idx, item, false),
         Some((owner, What::Action(action))) => {
-            let button = open_button().unwrap_or(-1);
             close_all();
-            super::toolbar::on_menu_action(owner, button, action);
+            super::toolbar::on_menu_action(owner, action);
         }
         None => {}
     }
@@ -1231,7 +1235,7 @@ unsafe fn dock_release(hwnd: HWND) -> bool {
         })
         .flatten();
         match committed {
-            Some(order) => app(|a| a.cfg.reorder_frequent(order, from.max(to) + 1)),
+            Some(order) => app(|a| a.cfg.reorder_frequent(order)),
             None => close_all(), // 不太可能：選單內容正被其他地方借用
         }
     }

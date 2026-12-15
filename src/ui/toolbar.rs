@@ -19,10 +19,10 @@ use super::renderer::{draw_text, fill_rect, text_width, Buffer, Gfx};
 use super::{about_dialog, category_editor, search_dialog};
 use crate::app::{app, rebuild_fonts, refresh_theme};
 use crate::autostart;
-use crate::config::{Item, Kind, MAX_ITEMS};
+use crate::config::{Item, Kind, MAX_LINKS};
 use crate::dpi::scale;
 use crate::icon_cache;
-use crate::localization::{set_english, t};
+use crate::localization::{is_english, set_english, t};
 use crate::shell::*;
 use crate::theme::Theme;
 
@@ -462,77 +462,43 @@ unsafe fn toggle_menu(hwnd: HWND, button: i32) {
     }
 }
 
-/// 選單項目被選取後由 popup_menu 呼叫（此時選單已關閉）
-/// 把程式加入「常用」（None）或第 n 個程式自訂類別。`owner` 是出錯時訊息框的父視窗。
-pub unsafe fn add_item_to(owner: HWND, target: Option<usize>, item: Item) {
-    let Some(ci) = target else {
-        return app(|a| a.cfg.add_frequent(item));
-    };
-    let added = app(|a| match a.cfg.programs.get_mut(ci) {
-        Some(c) if c.items.len() < MAX_ITEMS => {
-            if !c.items.iter().any(|i| i.same_target(&item)) {
-                c.items.push(item);
-                a.cfg.save();
-            }
-            true
-        }
-        _ => false,
-    });
-    if !added {
-        let text = t("這個類別已經滿了。", "This category is full.");
-        msg_box(owner, text, MB_ICONWARNING);
-    }
-    // 類別編輯視窗若開著，內容已過時：關掉，下次開啟時重新讀取
-    let editor = app(|a| a.editor);
-    if added && !editor.is_null() {
-        DestroyWindow(editor);
-    }
+/// 把程式加入「常用」
+pub fn add_to_frequent(item: Item) {
+    app(|a| a.cfg.add_frequent(item));
 }
 
-/// 把程式從第 `from` 個程式自訂類別移到第 `to` 個
-pub unsafe fn move_item(owner: HWND, from: usize, to: usize, item: Item) {
-    let moved = app(|a| {
-        let progs = &mut a.cfg.programs;
-        if from == to || from >= progs.len() || to >= progs.len() {
-            return false;
-        }
-        let exists = progs[to].items.iter().any(|i| i.same_target(&item));
-        if !exists && progs[to].items.len() >= MAX_ITEMS {
-            return false;
-        }
-        if !exists {
-            progs[to].items.push(item.clone());
-        }
-        // 只移走一筆（同一類別裡若有重複的，保留其他的）
-        if let Some(pos) = progs[from].items.iter().position(|i| i.same_target(&item)) {
-            progs[from].items.remove(pos);
-        }
-        a.cfg.save();
-        true
-    });
-    if !moved {
-        let text = t("這個類別已經滿了。", "This category is full.");
-        msg_box(owner, text, MB_ICONWARNING);
+/// 把程式加入「程式」選單的連結。`owner` 是出錯時訊息框的父視窗。
+pub unsafe fn add_to_programs(owner: HWND, item: Item) {
+    if !app(|a| a.cfg.add_link(Kind::Programs, item)) {
+        let text = if is_english() {
+            format!("The Programs menu can hold at most {MAX_LINKS} links.")
+        } else {
+            format!("程式選單最多只能放 {MAX_LINKS} 個連結。")
+        };
+        msg_box(owner, &text, MB_ICONWARNING);
         return;
     }
+    close_editor();
+}
+
+/// 連結編輯視窗若開著，內容已過時：關掉，下次開啟時重新讀取
+unsafe fn close_editor() {
     let editor = app(|a| a.editor);
     if !editor.is_null() {
         DestroyWindow(editor);
     }
 }
 
-/// `button`：這個選單是哪一顆按鈕開的
-pub unsafe fn on_menu_action(hwnd: HWND, button: i32, action: MenuAction) {
+/// 選單項目被選取後由 popup_menu 呼叫（此時選單已關閉）
+pub unsafe fn on_menu_action(hwnd: HWND, action: MenuAction) {
     let cmd = match action {
-        MenuAction::Launch(item) => {
-            // 從「程式」或「常用」啟動的才計入常用統計
-            if button == BTN_PROGRAMS || button == BTN_FREQUENT {
-                app(|a| a.cfg.record_usage(&item));
-            }
-            return launch(hwnd, &item);
+        MenuAction::Launch(item) => return launch(hwnd, &item),
+        MenuAction::AddToFrequent(item) => return add_to_frequent(item),
+        MenuAction::AddToPrograms(item) => return add_to_programs(hwnd, item),
+        MenuAction::RemoveLink(item) => {
+            app(|a| a.cfg.remove_link(Kind::Programs, &item));
+            return close_editor();
         }
-        MenuAction::AddTo(target, item) => return add_item_to(hwnd, target, item),
-        MenuAction::MoveTo(from, to, item) => return move_item(hwnd, from, to, item),
         MenuAction::RemoveFrequent(item) => {
             app(|a| a.cfg.remove_frequent(&item));
             return open_menu(hwnd, BTN_FREQUENT); // 重新顯示更新後的常用列

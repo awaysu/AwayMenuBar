@@ -1,4 +1,4 @@
-//! 項目 / 類別的編輯對話框（強制回應）：數個文字欄位＋確定 / 取消。
+//! 連結的編輯對話框（強制回應）：數個文字欄位＋確定 / 取消。
 
 use std::cell::RefCell;
 use std::mem::zeroed;
@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{apply_theme, create_dialog, dialog_msg, register_class};
 use crate::app::app;
-use crate::config::Kind;
+use crate::config::{file_label, Kind};
 use crate::dpi::scale;
 use crate::localization::t;
 use crate::shell::*;
@@ -217,19 +217,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 ID_OK => on_ok(hwnd),
                 ID_CANCEL => finish(None),
                 id if id >= ID_BROWSE0 => {
+                    let field = ID_FIELD0 + (id - ID_BROWSE0);
                     let picked = match app(|a| a.editor_kind) {
                         Kind::Programs => pick_program(hwnd),
-                        Kind::Documents => pick_folder(hwnd, t("選擇資料夾", "Choose a folder")),
+                        // 文件連結：原本是資料夾就選資料夾，否則選檔案
+                        Kind::Documents => {
+                            let current = field_text(hwnd, (field - ID_FIELD0) as usize)
+                                .unwrap_or_default();
+                            if std::path::Path::new(&expand_env(&current)).is_dir() {
+                                pick_folder(hwnd, t("選擇資料夾", "Choose a folder"))
+                            } else {
+                                pick_document(hwnd)
+                            }
+                        }
                     };
                     if let Some(path) = picked {
-                        SetWindowTextW(
-                            GetDlgItem(hwnd, ID_FIELD0 + (id - ID_BROWSE0)),
-                            w(&path).as_ptr(),
-                        );
-                        // 文件類別：選完資料夾，名稱直接改成資料夾的名稱
-                        let folder = std::path::Path::new(&path).file_name();
-                        if let (Kind::Documents, Some(name)) = (app(|a| a.editor_kind), folder) {
-                            let name = w(&name.to_string_lossy());
+                        SetWindowTextW(GetDlgItem(hwnd, field), w(&path).as_ptr());
+                        // 文件連結：選完之後，名稱直接改成檔案 / 資料夾的名稱
+                        if app(|a| a.editor_kind) == Kind::Documents {
+                            let name = w(&file_label(&path));
                             SetWindowTextW(GetDlgItem(hwnd, ID_FIELD0), name.as_ptr());
                         }
                     }

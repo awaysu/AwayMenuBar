@@ -1,5 +1,5 @@
-//! 搜尋程式：輸入名稱的一部分，從所有程式（自訂類別＋內建類別）中找出來並啟動，
-//! 也可以把找到的程式加入「常用」或某個自訂類別。由「常用」列最後一格開啟。
+//! 搜尋程式：輸入名稱的一部分，從所有程式（程式連結＋內建類別）中找出來並啟動，
+//! 也可以把找到的程式加入「常用」或「程式」選單。由「常用」列最後一格開啟。
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -40,9 +40,9 @@ const LIST_STYLE: u32 = 0x0001 | 0x0010 | 0x0040 | 0x0100 | 0x0020_0000;
 const NOTIFY_EDIT_CHANGE: u32 = 0x0300;
 const NOTIFY_LIST_DBLCLK: u32 = 2;
 const STATE_SELECTED: u32 = 0x0001;
-/// 「加入到」選單的命令：1 = 常用，100 + n = 第 n 個自訂類別
+/// 「加入到」選單的命令
 const CMD_FREQUENT: usize = 1;
-const CMD_CATEGORY: usize = 100;
+const CMD_PROGRAMS: usize = 2;
 
 #[repr(C)]
 struct MeasureItem {
@@ -84,15 +84,9 @@ fn collect(nodes: Vec<Node>, out: &mut Vec<Item>) {
     }
 }
 
-/// 自訂類別＋內建類別（設定、控制台、附屬應用程式、Office、全部程式）裡的所有程式，去除重複
+/// 程式連結＋內建類別（設定、控制台、附屬應用程式、Office、全部程式）裡的所有程式，去除重複
 fn all_programs() -> Vec<Item> {
-    let mut items: Vec<Item> = app(|a| {
-        a.cfg
-            .programs
-            .iter()
-            .flat_map(|c| c.items.clone())
-            .collect()
-    });
+    let mut items: Vec<Item> = app(|a| a.cfg.program_links.clone());
     collect(builtin::programs(), &mut items);
     let mut seen = HashSet::new();
     items.retain(|i| seen.insert((i.path.to_lowercase(), i.args.clone())));
@@ -216,43 +210,32 @@ unsafe fn selected(hwnd: HWND) -> Option<Item> {
     SHOWN.with(|s| s.borrow().get(usize::try_from(index).ok()?).cloned())
 }
 
-/// 啟動選取的程式，並計入常用統計
+/// 啟動選取的程式
 unsafe fn launch_selected(hwnd: HWND) {
     let Some(item) = selected(hwnd) else { return };
-    let owner = app(|a| {
-        a.cfg.record_usage(&item);
-        a.hwnd
-    });
+    let owner = app(|a| a.hwnd);
     DestroyWindow(hwnd);
     launch(owner, &item);
 }
 
-/// 「加入到…」：在按鈕下方跳出選單，選「常用」或某個自訂類別（名稱取目前設定裡的）
+/// 「加入到…」：在按鈕下方跳出選單，選「常用」或「程式」選單
 unsafe fn add_selected(hwnd: HWND) {
     let Some(item) = selected(hwnd) else { return };
-    let names: Vec<String> = app(|a| a.cfg.programs.iter().map(|c| c.label()).collect());
     let menu = CreatePopupMenu();
-    let label = w(t("常用", "Frequent"));
-    AppendMenuW(menu, MF_STRING, CMD_FREQUENT, label.as_ptr());
-    if !names.is_empty() {
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    }
-    for (i, name) in names.iter().enumerate() {
-        // 類別名稱裡的 & 要寫成 && 才不會被當成快速鍵
-        let text = w(&name.replace('&', "&&"));
-        AppendMenuW(menu, MF_STRING, CMD_CATEGORY + i, text.as_ptr());
-    }
+    let frequent = w(t("常用", "Frequent"));
+    let programs = w(t("程式選單", "Programs menu"));
+    AppendMenuW(menu, MF_STRING, CMD_FREQUENT, frequent.as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_PROGRAMS, programs.as_ptr());
     let mut rc: RECT = zeroed();
     GetWindowRect(GetDlgItem(hwnd, ID_ADD), &mut rc);
     let flags = TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN;
     let cmd = TrackPopupMenu(menu, flags, rc.left, rc.bottom, 0, hwnd, null()) as usize;
     DestroyMenu(menu);
-    let target = match cmd {
-        0 => return,
-        CMD_FREQUENT => None,
-        n => Some(n - CMD_CATEGORY),
-    };
-    toolbar::add_item_to(hwnd, target, item);
+    match cmd {
+        CMD_FREQUENT => toolbar::add_to_frequent(item),
+        CMD_PROGRAMS => toolbar::add_to_programs(hwnd, item),
+        _ => {}
+    }
 }
 
 /// 畫清單的一列：圖示＋名稱

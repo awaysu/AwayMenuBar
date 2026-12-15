@@ -1,20 +1,17 @@
 //! 設定檔：%APPDATA%\AwayMenuBar\config.json
-//! 只存「自訂類別」；內建類別（控制台、下載…）由 builtin.rs 自動產生，不可編輯。
+//! 只存使用者自己加的連結與「常用」；內建類別（控制台、下載…）由 builtin_categories.rs
+//! 自動產生，不可編輯。
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// 每一種（程式 / 文件）最多的自訂類別數
-pub const MAX_CATEGORIES: usize = 10;
-/// 每個類別最多的項目數
-pub const MAX_ITEMS: usize = 500;
+/// 程式 / 文件選單最上面，使用者自己加的連結最多幾個
+pub const MAX_LINKS: usize = 10;
 /// 設定檔格式版本
-const VERSION: u32 = 4;
-/// 「常用」列顯示幾個程式
+const VERSION: u32 = 5;
+/// 「常用」列顯示幾格（最後一格固定是「搜尋程式」）
 pub const FREQUENT_SLOTS: usize = 10;
-/// 使用次數最多記錄幾個程式
-const MAX_USAGE: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -56,47 +53,21 @@ impl Item {
     }
 }
 
-/// 預設自訂類別的名稱（中文, 英文）
-const DEFAULT_NAMES: [(&str, &str); 5] = [
-    ("自訂一", "Custom 1"),
-    ("自訂二", "Custom 2"),
-    ("自訂三", "Custom 3"),
-    ("自訂四", "Custom 4"),
-    ("自訂五", "Custom 5"),
-];
-
-impl Category {
-    /// 顯示用的名稱：還是預設名稱（沒被使用者改過）的類別跟著介面語言顯示，
-    /// 使用者自己取的名稱照原樣。
-    pub fn label(&self) -> String {
-        DEFAULT_NAMES
-            .iter()
-            .find(|(zh, en)| self.name == *zh || self.name == *en)
-            .map_or_else(
-                || self.name.clone(),
-                |(zh, en)| crate::localization::t(zh, en).to_string(),
-            )
-    }
-}
-
-/// 某個程式被啟動的次數（用來排出「常用」）
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Usage {
-    #[serde(flatten)]
-    pub item: Item,
-    pub count: u32,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct Category {
+/// 第 4 版以前的「自訂類別」：只在讀舊設定檔時用，轉成連結後就不再寫回
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct LegacyCategory {
     pub name: String,
-    /// 程式類別的內容
     #[serde(default)]
     pub items: Vec<Item>,
-    /// 文件類別：這個類別對應的資料夾（選單會列出資料夾內容）
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub folder: String,
 }
+
+/// 舊版預設自訂類別的名稱（沒被使用者改過名）
+const LEGACY_DEFAULT_NAMES: [&str; 10] = [
+    "自訂一", "自訂二", "自訂三", "自訂四", "自訂五", "Custom 1", "Custom 2", "Custom 3",
+    "Custom 4", "Custom 5",
+];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
@@ -123,16 +94,20 @@ pub struct Config {
     /// 工具列高度（96 DPI 下的像素）；0 = 自動（標準標題列高度）
     #[serde(default)]
     pub bar_height: i32,
+    /// 程式選單最上面的連結（最多 `MAX_LINKS` 個）
     #[serde(default)]
-    pub programs: Vec<Category>,
+    pub program_links: Vec<Item>,
+    /// 文件選單最上面的連結：檔案或資料夾（最多 `MAX_LINKS` 個）
     #[serde(default)]
-    pub documents: Vec<Category>,
-    /// 從程式選單 / 常用列啟動程式的次數
-    #[serde(default)]
-    pub usage: Vec<Usage>,
-    /// 使用者用右鍵手動加入「常用」的程式（排在最前面）
+    pub document_links: Vec<Item>,
+    /// 「常用」列的程式（使用者手動加入，依顯示順序）
     #[serde(default)]
     pub pinned: Vec<Item>,
+    /// 舊版的自訂類別，讀進來後轉成連結
+    #[serde(default, skip_serializing)]
+    programs: Vec<LegacyCategory>,
+    #[serde(default, skip_serializing)]
+    documents: Vec<LegacyCategory>,
 }
 
 /// 可選的下拉選單文字大小
@@ -156,16 +131,6 @@ fn default_menu_scale() -> i32 {
     140
 }
 
-fn custom_cats() -> Vec<Category> {
-    ["自訂一", "自訂二", "自訂三"]
-        .into_iter()
-        .map(|n| Category {
-            name: n.to_string(),
-            ..Default::default()
-        })
-        .collect()
-}
-
 impl Config {
     pub fn path() -> PathBuf {
         let base = std::env::var_os("APPDATA")
@@ -184,6 +149,10 @@ impl Config {
             Err(_) => Self::default_config(),
         };
         if cfg.version < VERSION {
+            if (1..5).contains(&cfg.version) {
+                // 第 5 版改了自訂類別的格式：先留一份舊設定檔
+                let _ = std::fs::copy(Self::path(), Self::path().with_extension("v4.json"));
+            }
             cfg.migrate();
             cfg.save();
         }
@@ -226,6 +195,29 @@ impl Config {
                 }
             }
         }
+        // 第 5 版：自訂類別改成直接放在選單上的連結（各最多 MAX_LINKS 個）
+        if self.version < 5 {
+            let mut links = Vec::new();
+            for c in std::mem::take(&mut self.programs) {
+                links.extend(c.items);
+            }
+            push_links(&mut self.program_links, links);
+
+            let mut links = Vec::new();
+            for c in std::mem::take(&mut self.documents) {
+                if !c.folder.is_empty() {
+                    // 預設名稱（自訂一…）沒有意義，改用資料夾本身的名稱
+                    let name = if LEGACY_DEFAULT_NAMES.contains(&c.name.as_str()) {
+                        file_label(&c.folder)
+                    } else {
+                        c.name.clone()
+                    };
+                    links.push(Item::new(&name, c.folder.clone()));
+                }
+                links.extend(c.items);
+            }
+            push_links(&mut self.document_links, links);
+        }
         self.version = VERSION;
     }
 
@@ -233,38 +225,12 @@ impl Config {
         self.dock == "taskbar"
     }
 
-    /// 記一次啟動
-    pub fn record_usage(&mut self, item: &Item) {
-        let list = &mut self.usage;
-        match list.iter_mut().find(|u| u.item.same_target(item)) {
-            Some(u) => {
-                u.count += 1;
-                u.item = item.clone(); // 名稱或圖示可能更新了
-            }
-            None => list.push(Usage {
-                item: item.clone(),
-                count: 1,
-            }),
-        }
-        // 次數多的排前面（次數相同時維持原本的先後）；超過上限就丟掉最少用的
-        list.sort_by_key(|u| std::cmp::Reverse(u.count));
-        list.truncate(MAX_USAGE);
-        self.save();
-    }
-
-    /// 「常用」列的內容：手動加入的在前，其餘用最常啟動的補滿，共 `FREQUENT_SLOTS` 個
+    /// 「常用」列的內容（不含最後一格的「搜尋程式」）
     pub fn frequent(&self) -> Vec<Item> {
-        let mut out: Vec<Item> = self.pinned.clone();
-        for u in &self.usage {
-            if !out.iter().any(|i| i.same_target(&u.item)) {
-                out.push(u.item.clone());
-            }
-        }
-        out.truncate(FREQUENT_SLOTS - 1); // 最後一格固定是「搜尋程式」
-        out
+        self.pinned.iter().take(FREQUENT_SLOTS - 1).cloned().collect()
     }
 
-    /// 手動加入「常用」；滿了就擠掉最早加入的
+    /// 加入「常用」；滿了就擠掉最早加入的
     pub fn add_frequent(&mut self, item: Item) {
         self.pinned.retain(|i| !i.same_target(&item));
         self.pinned.push(item);
@@ -274,19 +240,37 @@ impl Config {
         self.save();
     }
 
-    /// 在常用列上拖曳換位置後：`order` 是常用列目前的順序，前 `keep` 個變成手動加入
-    /// （固定在這些位置），其後的仍依使用次數補上。
-    pub fn reorder_frequent(&mut self, order: Vec<Item>, keep: usize) {
-        let keep = keep.max(self.pinned.len()).min(order.len());
-        self.pinned = order.into_iter().take(keep).collect();
+    /// 在常用列上拖曳換位置後：`order` 是常用列目前的順序
+    pub fn reorder_frequent(&mut self, order: Vec<Item>) {
+        self.pinned = order;
         self.save();
     }
 
-    /// 從「常用」移除（手動加入的與使用次數紀錄都清掉）
     pub fn remove_frequent(&mut self, item: &Item) {
         self.pinned.retain(|i| !i.same_target(item));
-        self.usage.retain(|u| !u.item.same_target(item));
         self.save();
+    }
+
+    /// 加入程式 / 文件連結。已經有同一個目標就不重複加；滿了回傳 false。
+    pub fn add_link(&mut self, kind: Kind, item: Item) -> bool {
+        let links = self.links_mut(kind);
+        if links.iter().any(|i| i.same_target(&item)) {
+            return true;
+        }
+        if links.len() >= MAX_LINKS {
+            return false;
+        }
+        links.push(item);
+        self.save();
+        true
+    }
+
+    pub fn remove_link(&mut self, kind: Kind, item: &Item) {
+        let links = self.links_mut(kind);
+        if let Some(pos) = links.iter().position(|i| i.same_target(item)) {
+            links.remove(pos);
+            self.save();
+        }
     }
 
     pub fn save(&self) {
@@ -299,17 +283,17 @@ impl Config {
         }
     }
 
-    pub fn cats(&self, kind: Kind) -> &Vec<Category> {
+    pub fn links(&self, kind: Kind) -> &Vec<Item> {
         match kind {
-            Kind::Programs => &self.programs,
-            Kind::Documents => &self.documents,
+            Kind::Programs => &self.program_links,
+            Kind::Documents => &self.document_links,
         }
     }
 
-    pub fn cats_mut(&mut self, kind: Kind) -> &mut Vec<Category> {
+    pub fn links_mut(&mut self, kind: Kind) -> &mut Vec<Item> {
         match kind {
-            Kind::Programs => &mut self.programs,
-            Kind::Documents => &mut self.documents,
+            Kind::Programs => &mut self.program_links,
+            Kind::Documents => &mut self.document_links,
         }
     }
 
@@ -323,10 +307,32 @@ impl Config {
             lang: default_lang(),
             menu_scale: default_menu_scale(),
             bar_height: 0,
-            programs: custom_cats(),
-            documents: custom_cats(),
-            usage: Vec::new(),
+            program_links: Vec::new(),
+            document_links: Vec::new(),
             pinned: Vec::new(),
+            programs: Vec::new(),
+            documents: Vec::new(),
         }
     }
+}
+
+/// 把 `new` 依序加到 `links`（去除重複），最多 `MAX_LINKS` 個
+fn push_links(links: &mut Vec<Item>, new: Vec<Item>) {
+    for it in new {
+        if links.len() >= MAX_LINKS {
+            break;
+        }
+        if !links.iter().any(|i| i.same_target(&it)) {
+            links.push(it);
+        }
+    }
+}
+
+/// 路徑最後一段的名稱（資料夾名稱或含副檔名的檔名）
+pub fn file_label(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    std::path::Path::new(trimmed)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
 }
