@@ -6,15 +6,17 @@ use std::rc::Rc;
 use crate::app::app;
 use crate::autostart;
 use crate::builtin_categories::{self as builtin, Node};
-use crate::config::{Item, Kind, BAR_HEIGHTS, FREQUENT_SLOTS, MENU_SCALES};
+use crate::config::{Item, Kind, Page, BAR_HEIGHTS, FREQUENT_SLOTS, MENU_SCALES};
 use crate::localization::t;
 use crate::shell::{expand_env, quick_access, search_path, QUICK_ACCESS};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command {
     ToggleLock,
-    EditPrograms,
-    EditDocuments,
+    /// 開啟「我的最愛與連結」設定視窗的某一頁
+    EditLinks(Page),
+    /// 新增程式到「我的最愛」（開啟程式清單 / 瀏覽）
+    AddFavorite,
     About,
     ToggleAutostart,
     Exit,
@@ -33,13 +35,13 @@ pub enum MenuItemKind {
     Launch(Item),
     Command(Command),
     Submenu(Rc<Vec<MenuItem>>),
-    /// 把程式加入「常用」
+    /// 把程式加入「我的最愛」
     AddToFrequent(Item),
     /// 把程式加入「程式」選單的連結
     AddToPrograms(Item),
     /// 從「程式」選單的連結移除
     RemoveLink(Item),
-    /// 從「常用」移除
+    /// 從「我的最愛」移除（會先確認）
     RemoveFrequent(Item),
     Separator,
     /// 灰色不可點（例如「（空白）」）
@@ -63,11 +65,11 @@ pub enum MenuIcon {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Context {
     None,
-    /// 內建程式類別裡的項目：可加入常用 / 程式選單
+    /// 內建程式類別裡的項目：可加入我的最愛 / 程式選單
     Add,
-    /// 程式選單上使用者自己加的連結：可加入常用 / 移除
+    /// 程式選單上使用者自己加的連結：可加入我的最愛 / 移除
     Link,
-    /// 常用列上的項目：可移除
+    /// 我的最愛列上的項目：可新增 / 移除
     Frequent,
 }
 
@@ -116,7 +118,6 @@ impl MenuItem {
 const GLYPH_LOCK: &str = "\u{E72E}";
 const GLYPH_UNLOCK: &str = "\u{E785}";
 const GLYPH_APPS: &str = "\u{E71D}";
-const GLYPH_DOCUMENT: &str = "\u{E8A5}";
 const GLYPH_SETTINGS: &str = "\u{E713}";
 const GLYPH_INFO: &str = "\u{E946}";
 const GLYPH_EXIT: &str = "\u{E7E8}";
@@ -127,6 +128,8 @@ const GLYPH_STAR: &str = "\u{E734}";
 const GLYPH_SEARCH: &str = "\u{E721}";
 const GLYPH_POSITION: &str = "\u{E7C4}";
 const GLYPH_REMOVE: &str = "\u{E74D}";
+const GLYPH_ADD: &str = "\u{E710}";
+const GLYPH_EDIT: &str = "\u{E70F}";
 
 fn disabled(text: &str) -> MenuItem {
     MenuItem {
@@ -168,7 +171,7 @@ fn from_nodes(nodes: Vec<Node>, context: Context) -> Vec<MenuItem> {
 /// 程式 / 文件選單：使用者的連結、分隔線、內建類別
 pub fn category_menu(kind: Kind) -> Vec<MenuItem> {
     let links = app(|a| a.cfg.links(kind).clone());
-    // 程式連結可用右鍵加入常用 / 移除
+    // 程式連結可用右鍵加入我的最愛 / 移除
     let context = match kind {
         Kind::Programs => Context::Link,
         Kind::Documents => Context::None,
@@ -178,7 +181,7 @@ pub fn category_menu(kind: Kind) -> Vec<MenuItem> {
         menu.push(MenuItem::separator());
     }
     menu.extend(match kind {
-        // 內建程式類別（設定～全部程式）的項目可用右鍵加入常用 / 程式選單
+        // 內建程式類別（設定～全部程式）的項目可用右鍵加入我的最愛 / 程式選單
         Kind::Programs => from_nodes(builtin::programs(), Context::Add),
         Kind::Documents => {
             let mut docs = builtin::documents();
@@ -204,7 +207,7 @@ pub fn category_menu(kind: Kind) -> Vec<MenuItem> {
     menu
 }
 
-/// 「常用」列：固定 `FREQUENT_SLOTS` 格，不足的補上不能點的空格
+/// 「我的最愛」列：固定 `FREQUENT_SLOTS` 格，不足的補上不能點的空格
 pub fn frequent_menu() -> Vec<MenuItem> {
     let mut items: Vec<MenuItem> = app(|a| a.cfg.frequent())
         .into_iter()
@@ -231,14 +234,10 @@ pub fn context_menu(item: &Item, context: Context) -> Vec<MenuItem> {
         context: Context::None,
     };
     if context == Context::Frequent {
-        return vec![entry(
-            t("從常用移除", "Remove from Frequent"),
-            MenuIcon::Glyph(GLYPH_REMOVE),
-            MenuItemKind::RemoveFrequent(item.clone()),
-        )];
+        return favorites_context_menu(Some(item));
     }
     let mut menu = vec![entry(
-        t("加入常用", "Add to Frequent"),
+        t("加入我的最愛", "Add to Favorites"),
         MenuIcon::Glyph(GLYPH_STAR),
         MenuItemKind::AddToFrequent(item.clone()),
     )];
@@ -256,6 +255,30 @@ pub fn context_menu(item: &Item, context: Context) -> Vec<MenuItem> {
             MenuItemKind::AddToPrograms(item.clone()),
         ));
     }
+    menu
+}
+
+/// 我的最愛列上按右鍵：新增、移除（`item` = 按在哪個程式上；空格或「搜尋程式」為 None）
+pub fn favorites_context_menu(item: Option<&Item>) -> Vec<MenuItem> {
+    let mut menu = vec![MenuItem::command(
+        t("新增…", "Add…"),
+        MenuIcon::Glyph(GLYPH_ADD),
+        Command::AddFavorite,
+    )];
+    if let Some(item) = item {
+        menu.push(MenuItem {
+            text: t("移除", "Remove").to_string(),
+            icon: MenuIcon::Glyph(GLYPH_REMOVE),
+            kind: MenuItemKind::RemoveFrequent(item.clone()),
+            context: Context::None,
+        });
+    }
+    menu.push(MenuItem::separator());
+    menu.push(MenuItem::command(
+        t("編輯我的最愛…", "Edit Favorites…"),
+        MenuIcon::Glyph(GLYPH_EDIT),
+        Command::EditLinks(Page::Favorites),
+    ));
     menu
 }
 
@@ -354,14 +377,9 @@ pub fn settings_menu() -> Vec<MenuItem> {
         lock,
         MenuItem::separator(),
         MenuItem::command(
-            t("程式連結…", "Program links…"),
-            MenuIcon::Glyph(GLYPH_APPS),
-            Command::EditPrograms,
-        ),
-        MenuItem::command(
-            t("文件連結…", "Document links…"),
-            MenuIcon::Glyph(GLYPH_DOCUMENT),
-            Command::EditDocuments,
+            t("我的最愛與連結…", "Favorites & links…"),
+            MenuIcon::Glyph(GLYPH_STAR),
+            Command::EditLinks(Page::Favorites),
         ),
         MenuItem::separator(),
         MenuItem::submenu(
@@ -376,7 +394,7 @@ pub fn settings_menu() -> Vec<MenuItem> {
         ),
         MenuItem::separator(),
         MenuItem::command(
-            t("結束 AwayMenuBar", "Exit AwayMenuBar"),
+            t("結束", "Exit"),
             MenuIcon::DestructiveGlyph(GLYPH_EXIT),
             Command::Exit,
         ),

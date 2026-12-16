@@ -1,11 +1,10 @@
-//! 連結編輯視窗：左邊是程式 / 文件選單最上面的連結清單，右邊操作按鈕。
-//! 程式：程式或捷徑。文件：檔案或資料夾。最多 `MAX_LINKS` 個，所有變更立即存檔。
-//! 內建類別不會出現在這裡。
+//! 「我的最愛與連結」設定視窗：上方三個分頁（我的最愛 / 程式連結 / 文件連結），
+//! 左邊是那一份清單，右邊操作按鈕。所有變更立即存檔。
+//! 我的最愛、程式連結：程式或捷徑。文件連結：檔案或資料夾。內建類別不會出現在這裡。
 
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::zeroed;
-use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
@@ -16,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::item_editor::{prompt, Field};
 use super::{apply_theme, create_dialog, dialog_msg, register_class};
 use crate::app::app;
-use crate::config::{file_label, Item, Kind, MAX_LINKS};
+use crate::config::{file_label, Item, Page};
 use crate::dpi::scale;
 use crate::icon_cache;
 use crate::localization::{is_english, t};
@@ -34,6 +33,11 @@ const ID_REMOVE: i32 = 105;
 const ID_UP: i32 = 106;
 const ID_DOWN: i32 = 107;
 const ID_COUNT: i32 = 110;
+/// 分頁按鈕：ID_TAB0 + Page 的順序
+const ID_TAB0: i32 = 120;
+const BS_AUTORADIOBUTTON: u32 = 0x9;
+const BS_PUSHLIKE: u32 = 0x1000;
+const BM_SETCHECK: u32 = 0x00F1;
 /// 右側按鈕由上到下的順序
 const SIDE_BUTTONS: [i32; 6] = [ID_ADD, ID_ADD_FOLDER, ID_EDIT, ID_REMOVE, ID_UP, ID_DOWN];
 
@@ -98,30 +102,33 @@ thread_local! {
     static REFRESHING: Cell<bool> = const { Cell::new(false) };
 }
 
-fn title(kind: Kind) -> String {
-    let what = match kind {
-        Kind::Programs => t("程式", "Programs"),
-        Kind::Documents => t("文件", "Documents"),
-    };
-    format!("{}{}", t("編輯連結：", "Edit links: "), what)
+fn page_label(page: Page) -> &'static str {
+    match page {
+        Page::Favorites => t("我的最愛", "Favorites"),
+        Page::Programs => t("程式連結", "Program links"),
+        Page::Documents => t("文件連結", "Document links"),
+    }
 }
 
-pub unsafe fn open(owner: HWND, kind: Kind) {
-    let old = app(|a| a.editor);
-    if !old.is_null() {
-        DestroyWindow(old);
+/// 開啟設定視窗並切到 `page`（已經開著就直接切頁）
+pub unsafe fn open(owner: HWND, page: Page) {
+    let existing = app(|a| a.editor);
+    if !existing.is_null() {
+        switch_page(existing, page);
+        SetForegroundWindow(existing);
+        return;
     }
     register_class(CLASS, Some(wnd_proc));
     let dpi = app(|a| {
-        a.editor_kind = kind;
+        a.editor_page = page;
         a.dpi
     });
     let hwnd = create_dialog(
         CLASS,
-        &title(kind),
+        t("我的最愛與連結", "Favorites & links"),
         owner,
-        scale(560, dpi),
-        scale(420, dpi),
+        scale(600, dpi),
+        scale(460, dpi),
         true,
     );
     if hwnd.is_null() {
@@ -133,17 +140,41 @@ pub unsafe fn open(owner: HWND, kind: Kind) {
     SetFocus(GetDlgItem(hwnd, ID_TREE));
 }
 
-fn kind() -> Kind {
-    app(|a| a.editor_kind)
+/// 清單在別處被改過（例如從選單加入我的最愛）：視窗開著就重新讀取
+pub unsafe fn reload() {
+    let hwnd = app(|a| a.editor);
+    if !hwnd.is_null() {
+        refresh(hwnd, selection(hwnd));
+    }
+}
+
+fn page() -> Page {
+    app(|a| a.editor_page)
 }
 
 unsafe fn create_controls(hwnd: HWND) {
-    let (dpi, font, kind) = app(|a| (a.dpi, a.fonts.ui, a.editor_kind));
+    let (dpi, font) = app(|a| (a.dpi, a.fonts.ui));
+    for (i, p) in Page::ALL.into_iter().enumerate() {
+        let group = if i == 0 { WS_GROUP } else { 0 };
+        ctl(
+            hwnd,
+            "BUTTON",
+            page_label(p),
+            WS_TABSTOP | group | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ID_TAB0 + i as i32,
+            font,
+        );
+    }
     let tree = ctl(
         hwnd,
         "SysTreeView32",
         "",
-        TVS_STYLE | WS_TABSTOP,
+        TVS_STYLE | WS_TABSTOP | WS_GROUP,
         WS_EX_CLIENTEDGE,
         0,
         0,
@@ -153,27 +184,38 @@ unsafe fn create_controls(hwnd: HWND) {
         font,
     );
     SendMessageW(tree, TVM_SETITEMHEIGHT, scale(24, dpi) as usize, 0);
-    let add = match kind {
-        Kind::Programs => t("＋ 新增程式…", "＋ Add program…"),
-        Kind::Documents => t("＋ 新增檔案…", "＋ Add file…"),
-    };
-    let mut labels = vec![(ID_ADD, add)];
-    if kind == Kind::Documents {
-        labels.push((ID_ADD_FOLDER, t("＋ 新增資料夾…", "＋ Add folder…")));
-    }
-    labels.extend([
+    let labels = [
+        (ID_ADD, ""),
+        (ID_ADD_FOLDER, t("＋ 新增資料夾…", "＋ Add folder…")),
         (ID_EDIT, t("編輯…", "Edit…")),
         (ID_REMOVE, t("移除", "Remove")),
         (ID_UP, t("↑ 上移", "↑ Move up")),
         (ID_DOWN, t("↓ 下移", "↓ Move down")),
         (ID_CANCEL, t("關閉", "Close")),
-    ]);
+    ];
     for (id, text) in labels {
         ctl(hwnd, "BUTTON", text, WS_TABSTOP, 0, 0, 0, 0, 0, id, font);
     }
     ctl(hwnd, "STATIC", "", 0, 0, 0, 0, 0, 0, ID_COUNT, font);
-    layout(hwnd);
     apply_theme(hwnd);
+    switch_page(hwnd, page());
+}
+
+/// 切到另一頁：分頁按鈕、右側按鈕、清單內容跟著換
+unsafe fn switch_page(hwnd: HWND, page: Page) {
+    app(|a| a.editor_page = page);
+    for (i, p) in Page::ALL.into_iter().enumerate() {
+        let tab = GetDlgItem(hwnd, ID_TAB0 + i as i32);
+        SendMessageW(tab, BM_SETCHECK, (p == page) as usize, 0);
+    }
+    let add = match page {
+        Page::Favorites | Page::Programs => t("＋ 新增程式…", "＋ Add program…"),
+        Page::Documents => t("＋ 新增檔案…", "＋ Add file…"),
+    };
+    SetWindowTextW(GetDlgItem(hwnd, ID_ADD), w(add).as_ptr());
+    let folder = if page == Page::Documents { SW_SHOW } else { SW_HIDE };
+    ShowWindow(GetDlgItem(hwnd, ID_ADD_FOLDER), folder);
+    layout(hwnd);
     refresh(hwnd, Some(0));
 }
 
@@ -189,15 +231,23 @@ unsafe fn layout(hwnd: HWND) {
     let side_x = cw - pad - side_w;
     let bottom_y = ch - pad - button_h;
 
+    // 隱藏的按鈕（例如不是文件頁時的「新增資料夾」）不佔位置
     let place = |id: i32, x: i32, y: i32, w: i32, h: i32| {
         let child = GetDlgItem(hwnd, id);
-        if !child.is_null() {
+        let shown = !child.is_null() && IsWindowVisible(child) != 0;
+        if shown {
             MoveWindow(child, x, y, w, h, 1);
         }
-        !child.is_null()
+        shown
     };
-    place(ID_TREE, pad, pad, side_x - pad * 2, bottom_y - pad * 2);
-    let mut y = pad;
+    // 分頁按鈕列
+    let tab_w = s(120);
+    for i in 0..Page::ALL.len() as i32 {
+        place(ID_TAB0 + i, pad + i * (tab_w + s(4)), pad, tab_w, button_h);
+    }
+    let top = pad + button_h + pad;
+    place(ID_TREE, pad, top, side_x - pad * 2, bottom_y - pad - top);
+    let mut y = top;
     for id in SIDE_BUTTONS {
         if place(id, side_x, y, side_w, button_h) {
             y += button_h + gap;
@@ -225,7 +275,8 @@ unsafe fn tree_insert(tree: HWND, text: &str, image: i32, lparam: isize) -> isiz
 /// 依設定重建清單，並選取第 `sel` 個（超出範圍就選最後一個）
 unsafe fn refresh(hwnd: HWND, sel: Option<usize>) {
     let tree = GetDlgItem(hwnd, ID_TREE);
-    let (links, dpi): (Vec<Item>, i32) = app(|a| (a.cfg.links(a.editor_kind).clone(), a.dpi));
+    let (page, links, dpi): (Page, Vec<Item>, i32) =
+        app(|a| (a.editor_page, a.cfg.list(a.editor_page).clone(), a.dpi));
 
     let size = scale(16, dpi);
     let images = ImageList_Create(size, size, ILC_MASK_COLOR32, 16, 16);
@@ -246,7 +297,11 @@ unsafe fn refresh(hwnd: HWND, sel: Option<usize>) {
         } else {
             ImageList_ReplaceIcon(images, -1, icon)
         };
-        let label = format!("{}  —  {}", it.name, it.path);
+        let label = if it.path.starts_with("shell:") {
+            it.name.clone() // Windows 市集 App 之類的，路徑沒有意義
+        } else {
+            format!("{}  —  {}", it.name, it.path)
+        };
         let h = tree_insert(tree, &label, image, i as isize);
         if sel == Some(i) {
             sel_handle = h;
@@ -258,7 +313,7 @@ unsafe fn refresh(hwnd: HWND, sel: Option<usize>) {
     }
     REFRESHING.with(|r| r.set(false));
     InvalidateRect(tree, null(), 1);
-    let count = format!("{} / {MAX_LINKS}", links.len());
+    let count = format!("{} / {}", links.len(), page.max());
     SetWindowTextW(GetDlgItem(hwnd, ID_COUNT), w(&count).as_ptr());
     update_buttons(hwnd);
 }
@@ -279,10 +334,10 @@ unsafe fn selection(hwnd: HWND) -> Option<usize> {
 /// 依選取狀態啟用 / 停用右側按鈕
 unsafe fn update_buttons(hwnd: HWND) {
     let sel = selection(hwnd);
-    let count = app(|a| a.cfg.links(a.editor_kind).len());
+    let (count, max) = app(|a| (a.cfg.list(a.editor_page).len(), a.editor_page.max()));
     let states = [
-        (ID_ADD, count < MAX_LINKS),
-        (ID_ADD_FOLDER, count < MAX_LINKS),
+        (ID_ADD, count < max),
+        (ID_ADD_FOLDER, count < max),
         (ID_EDIT, sel.is_some()),
         (ID_REMOVE, sel.is_some()),
         (ID_UP, sel.is_some_and(|i| i > 0)),
@@ -298,41 +353,38 @@ unsafe fn update_buttons(hwnd: HWND) {
 
 // ───────────────────────── 操作 ─────────────────────────
 
-/// 修改目前種類的連結清單並存檔
+/// 修改目前這一頁的清單並存檔
 fn edit_links<R>(f: impl FnOnce(&mut Vec<Item>) -> R) -> R {
     app(|a| {
-        let kind = a.editor_kind;
-        let r = f(a.cfg.links_mut(kind));
+        let page = a.editor_page;
+        let r = f(a.cfg.list_mut(page));
         a.cfg.save();
         r
     })
 }
 
-/// 程式名稱：檔名不含副檔名
-fn file_stem(path: &str) -> String {
-    let p = Path::new(path);
-    p.file_stem()
-        .or_else(|| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string())
-}
-
-/// 新增一個連結；已經有同一個目標就只選取它
+/// 新增：程式 → 開啟程式清單挑選（或瀏覽），文件 → 選檔案 / 資料夾。
+/// 已經有同一個目標就只選取它。
 unsafe fn add(hwnd: HWND, folder: bool) {
-    let picked = match kind() {
-        Kind::Programs => pick_program(hwnd).map(|p| (file_stem(&p), p)),
-        Kind::Documents if folder => {
+    let page = page();
+    let picked = match page {
+        Page::Favorites | Page::Programs => {
+            // 挑好之後由 toolbar::add_to 加入，並呼叫 reload() 更新這個視窗
+            return super::search_dialog::pick(hwnd, page);
+        }
+        Page::Documents if folder => {
             pick_folder(hwnd, t("選擇資料夾", "Choose a folder")).map(|p| (file_label(&p), p))
         }
-        Kind::Documents => pick_document(hwnd).map(|p| (file_label(&p), p)),
+        Page::Documents => pick_document(hwnd).map(|p| (file_label(&p), p)),
     };
     let Some((name, path)) = picked else { return };
     let item = Item::new(&name, path);
+    let max = page.max();
     let index = edit_links(|links| {
         if let Some(i) = links.iter().position(|i| i.same_target(&item)) {
             return Some(i);
         }
-        (links.len() < MAX_LINKS).then(|| {
+        (links.len() < max).then(|| {
             links.push(item);
             links.len() - 1
         })
@@ -341,17 +393,38 @@ unsafe fn add(hwnd: HWND, folder: bool) {
         Some(i) => refresh(hwnd, Some(i)),
         None => {
             let text = if is_english() {
-                format!("At most {MAX_LINKS} links.")
+                format!("At most {max} links.")
             } else {
-                format!("最多只能放 {MAX_LINKS} 個連結。")
+                format!("最多只能放 {max} 個連結。")
             };
             msg_box(hwnd, &text, MB_ICONWARNING);
         }
     }
 }
 
+/// 移除選取的項目：先問 是 / 否
+unsafe fn remove(hwnd: HWND, i: usize) {
+    let Some(it) = app(|a| a.cfg.list(a.editor_page).get(i).cloned()) else {
+        return;
+    };
+    let text = if is_english() {
+        format!("Remove \"{}\"?", it.name)
+    } else {
+        format!("確定要移除「{}」嗎？", it.name)
+    };
+    if msg_box(hwnd, &text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+        return;
+    }
+    edit_links(|links| {
+        if i < links.len() {
+            links.remove(i);
+        }
+    });
+    refresh(hwnd, Some(i));
+}
+
 unsafe fn edit(hwnd: HWND, i: usize) {
-    let Some(it) = app(|a| a.cfg.links(a.editor_kind).get(i).cloned()) else {
+    let Some(it) = app(|a| a.cfg.list(a.editor_page).get(i).cloned()) else {
         return;
     };
     let mut fields = vec![
@@ -368,7 +441,7 @@ unsafe fn edit(hwnd: HWND, i: usize) {
             browse: true,
         },
     ];
-    if kind() == Kind::Programs {
+    if page() != Page::Documents {
         fields.push(Field {
             label: t("參數(&A)：", "&Args:"),
             value: &it.args,
@@ -376,7 +449,7 @@ unsafe fn edit(hwnd: HWND, i: usize) {
             browse: false,
         });
     }
-    let Some(v) = prompt(hwnd, t("編輯連結", "Edit link"), &fields) else {
+    let Some(v) = prompt(hwnd, t("編輯", "Edit"), &fields) else {
         return;
     };
     // 路徑照使用者輸入的原樣存（環境變數不展開）；路徑沒改就保留原本指定的圖示來源
@@ -406,13 +479,12 @@ unsafe fn command(hwnd: HWND, id: i32) {
         (ID_ADD, _) => add(hwnd, false),
         (ID_ADD_FOLDER, _) => add(hwnd, true),
         (ID_EDIT, Some(i)) => edit(hwnd, i),
-        (ID_REMOVE, Some(i)) => {
-            edit_links(|links| {
-                if i < links.len() {
-                    links.remove(i);
-                }
-            });
-            refresh(hwnd, Some(i));
+        (ID_REMOVE, Some(i)) => remove(hwnd, i),
+        (tab, _) if (ID_TAB0..ID_TAB0 + Page::ALL.len() as i32).contains(&tab) => {
+            let new = Page::ALL[(tab - ID_TAB0) as usize];
+            if new != page() {
+                switch_page(hwnd, new);
+            }
         }
         (ID_UP | ID_DOWN, Some(i)) => {
             let to = if id == ID_UP { i.checked_sub(1) } else { Some(i + 1) };

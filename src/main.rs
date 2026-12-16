@@ -10,6 +10,7 @@ mod config;
 mod dpi;
 mod icon_cache;
 mod localization;
+mod most_used;
 mod shell;
 mod theme;
 mod ui;

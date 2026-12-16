@@ -1,4 +1,4 @@
-//! 工具列視窗：四個扁平按鈕（九宮格設定 / 程式 / 文件 / 常用）。
+//! 工具列視窗：四個扁平按鈕（九宮格設定 / 程式 / 文件 / 我的最愛）。
 //! 不搶鍵盤焦點（WS_EX_NOACTIVATE），圓角與外框由 DWM 提供，內容以 GDI / GDI+ 自繪。
 
 use std::ffi::c_void;
@@ -19,7 +19,7 @@ use super::renderer::{draw_text, fill_rect, text_width, Buffer, Gfx};
 use super::{about_dialog, category_editor, search_dialog};
 use crate::app::{app, rebuild_fonts, refresh_theme};
 use crate::autostart;
-use crate::config::{Item, Kind, MAX_LINKS};
+use crate::config::{Item, Kind, Page};
 use crate::dpi::scale;
 use crate::icon_cache;
 use crate::localization::{is_english, set_english, t};
@@ -44,7 +44,7 @@ const BTN_DOCUMENTS: i32 = 2;
 const BTN_FREQUENT: i32 = 3;
 const BUTTONS: usize = 4;
 
-/// 四個按鈕在 96 DPI 下的寬度：設定 40、程式 100、文件 100、常用 100
+/// 四個按鈕在 96 DPI 下的寬度：設定 40、程式 100、文件 100、我的最愛 100
 const BUTTON_W: [i32; BUTTONS] = [40, 100, 100, 100];
 const DEFAULT_WIDTH: i32 = 340;
 const ICON: i32 = 16;
@@ -99,7 +99,7 @@ pub struct ToolbarState {
 
 fn button_label(i: usize) -> &'static str {
     match i as i32 {
-        BTN_FREQUENT => t("常用", "Frequent"),
+        BTN_FREQUENT => t("我的最愛", "Favorites"),
         BTN_PROGRAMS => t("程式", "Programs"),
         BTN_DOCUMENTS => t("文件", "Documents"),
         _ => "",
@@ -462,46 +462,70 @@ unsafe fn toggle_menu(hwnd: HWND, button: i32) {
     }
 }
 
-/// 把程式加入「常用」
-pub fn add_to_frequent(item: Item) {
-    app(|a| a.cfg.add_frequent(item));
-}
-
-/// 把程式加入「程式」選單的連結。`owner` 是出錯時訊息框的父視窗。
-pub unsafe fn add_to_programs(owner: HWND, item: Item) {
-    if !app(|a| a.cfg.add_link(Kind::Programs, item)) {
-        let text = if is_english() {
-            format!("The Programs menu can hold at most {MAX_LINKS} links.")
-        } else {
-            format!("程式選單最多只能放 {MAX_LINKS} 個連結。")
+/// 把程式加入「我的最愛」或程式選單。`owner` 是出錯時訊息框的父視窗。
+/// 回傳是否加入成功（已經有了也算成功）。
+pub unsafe fn add_to(owner: HWND, page: Page, item: Item) -> bool {
+    if !app(|a| a.cfg.add_to(page, item)) {
+        let max = page.max();
+        let text = match page {
+            Page::Favorites => {
+                if is_english() {
+                    format!("Favorites can hold at most {max} programs.")
+                } else {
+                    format!("我的最愛最多只能放 {max} 個程式。")
+                }
+            }
+            _ => {
+                if is_english() {
+                    format!("At most {max} links.")
+                } else {
+                    format!("最多只能放 {max} 個連結。")
+                }
+            }
         };
         msg_box(owner, &text, MB_ICONWARNING);
-        return;
+        return false;
     }
-    close_editor();
+    category_editor::reload();
+    true
 }
 
-/// 連結編輯視窗若開著，內容已過時：關掉，下次開啟時重新讀取
-unsafe fn close_editor() {
-    let editor = app(|a| a.editor);
-    if !editor.is_null() {
-        DestroyWindow(editor);
+/// 從「我的最愛」移除：先問 是 / 否
+pub unsafe fn remove_favorite(owner: HWND, item: &Item) -> bool {
+    let text = if is_english() {
+        format!("Remove \"{}\" from Favorites?", item.name)
+    } else {
+        format!("確定要從我的最愛移除「{}」嗎？", item.name)
+    };
+    if msg_box(owner, &text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+        return false;
     }
+    app(|a| a.cfg.remove_frequent(item));
+    category_editor::reload();
+    true
 }
 
 /// 選單項目被選取後由 popup_menu 呼叫（此時選單已關閉）
 pub unsafe fn on_menu_action(hwnd: HWND, action: MenuAction) {
     let cmd = match action {
         MenuAction::Launch(item) => return launch(hwnd, &item),
-        MenuAction::AddToFrequent(item) => return add_to_frequent(item),
-        MenuAction::AddToPrograms(item) => return add_to_programs(hwnd, item),
+        MenuAction::AddToFrequent(item) => {
+            add_to(hwnd, Page::Favorites, item);
+            return;
+        }
+        MenuAction::AddToPrograms(item) => {
+            add_to(hwnd, Page::Programs, item);
+            return;
+        }
         MenuAction::RemoveLink(item) => {
             app(|a| a.cfg.remove_link(Kind::Programs, &item));
-            return close_editor();
+            return category_editor::reload();
         }
         MenuAction::RemoveFrequent(item) => {
-            app(|a| a.cfg.remove_frequent(&item));
-            return open_menu(hwnd, BTN_FREQUENT); // 重新顯示更新後的常用列
+            if remove_favorite(hwnd, &item) {
+                open_menu(hwnd, BTN_FREQUENT); // 重新顯示更新後的我的最愛列
+            }
+            return;
         }
         MenuAction::Command(cmd) => cmd,
     };
@@ -519,8 +543,8 @@ pub unsafe fn on_menu_action(hwnd: HWND, action: MenuAction) {
             }
             InvalidateRect(hwnd, null(), 0);
         }
-        Command::EditPrograms => category_editor::open(hwnd, Kind::Programs),
-        Command::EditDocuments => category_editor::open(hwnd, Kind::Documents),
+        Command::EditLinks(page) => category_editor::open(hwnd, page),
+        Command::AddFavorite => search_dialog::pick(hwnd, Page::Favorites),
         Command::About => about_dialog::open(hwnd),
         Command::Search => search_dialog::open(hwnd),
         Command::ToggleAutostart => {
@@ -825,8 +849,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let Zone::Button(i) = view().zone(hwnd, x_of(lp)) {
                 popup_menu::close_all();
                 match i {
-                    BTN_PROGRAMS => category_editor::open(hwnd, Kind::Programs),
-                    BTN_DOCUMENTS => category_editor::open(hwnd, Kind::Documents),
+                    BTN_FREQUENT => category_editor::open(hwnd, Page::Favorites),
+                    BTN_PROGRAMS => category_editor::open(hwnd, Page::Programs),
+                    BTN_DOCUMENTS => category_editor::open(hwnd, Page::Documents),
                     BTN_SETTINGS => open_menu(hwnd, BTN_SETTINGS),
                     _ => {}
                 }

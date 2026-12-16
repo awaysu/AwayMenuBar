@@ -30,7 +30,10 @@ pub fn get(path: &str, large: bool) -> HICON {
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase());
     let by_ext = ext.as_deref().filter(|e| {
-        !PER_FILE_EXT.contains(e) && indexed(path).is_none() && !Path::new(path).is_dir()
+        !PER_FILE_EXT.contains(e)
+            && !is_shell_path(path)
+            && indexed(path).is_none()
+            && !Path::new(path).is_dir()
     });
     let key = match by_ext {
         Some(e) => (format!("*.{e}"), large),
@@ -81,7 +84,21 @@ unsafe fn extract(file: &str, index: i32, large: bool) -> HICON {
     icon
 }
 
+/// shell:AppsFolder\… 這類 Shell 命名空間的項目（不是檔案）
+fn is_shell_path(path: &str) -> bool {
+    path.len() > 6 && path[..6].eq_ignore_ascii_case("shell:")
+}
+
 unsafe fn load(path: &str, by_ext: bool, large: bool) -> HICON {
+    let size = if large {
+        SHGFI_LARGEICON
+    } else {
+        SHGFI_SMALLICON
+    };
+    if is_shell_path(path) {
+        return crate::shell::shell_item_info(path, SHGFI_ICON | size)
+            .map_or(null_mut(), |sfi| sfi.hIcon);
+    }
     if let Some((file, index)) = indexed(path) {
         return extract(file, index, large);
     }
@@ -93,11 +110,6 @@ unsafe fn load(path: &str, by_ext: bool, large: bool) -> HICON {
         }
     }
     let mut sfi: SHFILEINFOW = zeroed();
-    let size = if large {
-        SHGFI_LARGEICON
-    } else {
-        SHGFI_SMALLICON
-    };
     // by_ext：只依副檔名查圖示，不去碰檔案本身（快，也不會卡在網路磁碟上）
     let (attrs, flags) = if by_ext {
         (

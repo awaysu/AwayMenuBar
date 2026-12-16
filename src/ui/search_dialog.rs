@@ -1,5 +1,8 @@
-//! 搜尋程式：輸入名稱的一部分，從所有程式（程式連結＋內建類別）中找出來並啟動，
-//! 也可以把找到的程式加入「常用」或「程式」選單。由「常用」列最後一格開啟。
+//! 搜尋程式：輸入名稱的一部分，從所有程式（程式連結＋內建類別＋Windows 最常使用）中
+//! 找出來並啟動，也可以把找到的程式加入「我的最愛」或「程式」選單。由我的最愛列最後一格開啟。
+//! 另有「挑選」模式（新增到我的最愛 / 程式連結）：選一個程式加入，或「瀏覽…」找執行檔。
+
+use std::cell::Cell;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -15,7 +18,7 @@ use super::renderer::{draw_text, fill_rect};
 use super::{apply_theme, create_dialog, dialog_msg, register_class, toolbar};
 use crate::app::app;
 use crate::builtin_categories::{self as builtin, Node};
-use crate::config::Item;
+use crate::config::{Item, Page};
 use crate::dpi::scale;
 use crate::icon_cache;
 use crate::localization::t;
@@ -25,6 +28,8 @@ const CLASS: &str = "AwayMenuBarSearch";
 const ID_OK: i32 = 1;
 const ID_CANCEL: i32 = 2;
 const ID_ADD: i32 = 3;
+/// 挑選模式：瀏覽程式位置
+const ID_BROWSE: i32 = 4;
 const ID_QUERY: i32 = 100;
 const ID_LIST: i32 = 101;
 const MAX_RESULTS: usize = 300;
@@ -68,6 +73,8 @@ struct DrawItem {
 }
 
 thread_local! {
+    /// None = 搜尋並啟動；Some(page) = 挑選程式加入那一份清單
+    static MODE: Cell<Option<Page>> = const { Cell::new(None) };
     /// 所有可搜尋的程式（開啟視窗時收集一次）
     static ALL: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
     /// 目前清單上顯示的結果，順序與 ListBox 相同
@@ -84,27 +91,47 @@ fn collect(nodes: Vec<Node>, out: &mut Vec<Item>) {
     }
 }
 
-/// 程式連結＋內建類別（設定、控制台、附屬應用程式、Office、全部程式）裡的所有程式，去除重複
+/// 程式連結＋內建類別（設定、控制台、附屬應用程式、Office、全部程式）＋Windows 最常使用
+/// 裡的所有程式，去除重複
 fn all_programs() -> Vec<Item> {
     let mut items: Vec<Item> = app(|a| a.cfg.program_links.clone());
     collect(builtin::programs(), &mut items);
+    items.extend(crate::most_used::most_used(50));
     let mut seen = HashSet::new();
     items.retain(|i| seen.insert((i.path.to_lowercase(), i.args.clone())));
     items.sort_by_key(|i| i.name.to_lowercase());
     items
 }
 
+/// 搜尋程式並啟動
 pub unsafe fn open(owner: HWND) {
+    show(owner, None);
+}
+
+/// 挑選一個程式加入「我的最愛」或程式連結
+pub unsafe fn pick(owner: HWND, page: Page) {
+    show(owner, Some(page));
+}
+
+unsafe fn show(owner: HWND, mode: Option<Page>) {
     let existing = app(|a| a.search);
     if !existing.is_null() {
-        SetForegroundWindow(existing);
-        return;
+        if MODE.with(|m| m.get()) == mode {
+            SetForegroundWindow(existing);
+            return;
+        }
+        DestroyWindow(existing);
     }
+    MODE.with(|m| m.set(mode));
     register_class(CLASS, Some(wnd_proc));
     let (dpi, font) = app(|a| (a.dpi, a.fonts.ui));
     let s = |v| scale(v, dpi);
     let (cw, ch, pad) = (s(440), s(460), s(14));
-    let title = t("搜尋程式", "Search programs");
+    let title = match mode {
+        None => t("搜尋程式", "Search programs"),
+        Some(Page::Favorites) => t("新增到我的最愛", "Add to Favorites"),
+        Some(_) => t("新增程式連結", "Add program link"),
+    };
     let hwnd = create_dialog(CLASS, title, owner, cw, ch, false);
     if hwnd.is_null() {
         return;
@@ -141,16 +168,35 @@ pub unsafe fn open(owner: HWND) {
         font,
     );
     let (bw, bh, by) = (s(90), s(32), ch - pad - s(32));
+    let picking = mode.is_some();
     let buttons = [
-        (ID_ADD, t("加入到… ▾", "Add to… ▾"), pad, s(120), 0),
+        if picking {
+            (ID_BROWSE, t("瀏覽…", "Browse…"), pad, s(120), 0)
+        } else {
+            (ID_ADD, t("加入到… ▾", "Add to… ▾"), pad, s(120), 0)
+        },
         (
             ID_OK,
-            t("開啟", "Open"),
+            if picking {
+                t("加入", "Add")
+            } else {
+                t("開啟", "Open")
+            },
             cw - pad - bw * 2 - s(8),
             bw,
             BS_DEFPUSHBUTTON as u32,
         ),
-        (ID_CANCEL, t("關閉", "Close"), cw - pad - bw, bw, 0),
+        (
+            ID_CANCEL,
+            if picking {
+                t("取消", "Cancel")
+            } else {
+                t("關閉", "Close")
+            },
+            cw - pad - bw,
+            bw,
+            0,
+        ),
     ];
     for (id, text, x, w, style) in buttons {
         ctl(
@@ -218,11 +264,11 @@ unsafe fn launch_selected(hwnd: HWND) {
     launch(owner, &item);
 }
 
-/// 「加入到…」：在按鈕下方跳出選單，選「常用」或「程式」選單
+/// 「加入到…」：在按鈕下方跳出選單，選「我的最愛」或「程式」選單
 unsafe fn add_selected(hwnd: HWND) {
     let Some(item) = selected(hwnd) else { return };
     let menu = CreatePopupMenu();
-    let frequent = w(t("常用", "Frequent"));
+    let frequent = w(t("我的最愛", "Favorites"));
     let programs = w(t("程式選單", "Programs menu"));
     AppendMenuW(menu, MF_STRING, CMD_FREQUENT, frequent.as_ptr());
     AppendMenuW(menu, MF_STRING, CMD_PROGRAMS, programs.as_ptr());
@@ -232,9 +278,31 @@ unsafe fn add_selected(hwnd: HWND) {
     let cmd = TrackPopupMenu(menu, flags, rc.left, rc.bottom, 0, hwnd, null()) as usize;
     DestroyMenu(menu);
     match cmd {
-        CMD_FREQUENT => toolbar::add_to_frequent(item),
-        CMD_PROGRAMS => toolbar::add_to_programs(hwnd, item),
+        CMD_FREQUENT => {
+            toolbar::add_to(hwnd, Page::Favorites, item);
+        }
+        CMD_PROGRAMS => {
+            toolbar::add_to(hwnd, Page::Programs, item);
+        }
         _ => {}
+    }
+}
+
+/// 挑選模式：把選取的程式（或瀏覽找到的執行檔）加入目標清單，成功就關閉視窗
+unsafe fn pick_selected(hwnd: HWND, page: Page, browse: bool) {
+    let item = if browse {
+        let Some(path) = pick_program(hwnd) else { return };
+        let p = std::path::Path::new(&path);
+        let name = p
+            .file_stem()
+            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        Item::new(&name, path)
+    } else {
+        let Some(item) = selected(hwnd) else { return };
+        item
+    };
+    if toolbar::add_to(hwnd, page, item) {
+        DestroyWindow(hwnd);
     }
 }
 
@@ -285,7 +353,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let (id, code) = ((wp & 0xFFFF) as i32, ((wp >> 16) & 0xFFFF) as u32);
             match (id, code) {
                 (ID_QUERY, NOTIFY_EDIT_CHANGE) => refresh(hwnd),
-                (ID_LIST, NOTIFY_LIST_DBLCLK) | (ID_OK, _) => launch_selected(hwnd),
+                (ID_LIST, NOTIFY_LIST_DBLCLK) | (ID_OK, _) => match MODE.with(|m| m.get()) {
+                    Some(page) => pick_selected(hwnd, page, false),
+                    None => launch_selected(hwnd),
+                },
+                (ID_BROWSE, _) => {
+                    if let Some(page) = MODE.with(|m| m.get()) {
+                        pick_selected(hwnd, page, true);
+                    }
+                }
                 (ID_ADD, _) => add_selected(hwnd),
                 (ID_CANCEL, _) => {
                     DestroyWindow(hwnd);

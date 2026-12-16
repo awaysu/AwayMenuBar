@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, HFONT};
 
-use crate::config::{Config, Kind};
+use crate::config::{Config, Page};
 use crate::dpi::{scale, scale_pct};
 use crate::localization::is_english;
 use crate::shell::w;
@@ -37,7 +37,8 @@ pub struct App {
     pub theme: Theme,
     pub toolbar: ToolbarState,
     pub editor: HWND,
-    pub editor_kind: Kind,
+    /// 設定視窗目前顯示的頁面
+    pub editor_page: Page,
     pub about: HWND,
     /// 搜尋程式視窗
     pub search: HWND,
@@ -52,7 +53,7 @@ thread_local! {
         theme: Theme::current(),
         toolbar: ToolbarState::default(),
         editor: null_mut(),
-        editor_kind: Kind::Programs,
+        editor_page: Page::Favorites,
         about: null_mut(),
         search: null_mut(),
     });

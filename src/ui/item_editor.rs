@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{apply_theme, create_dialog, dialog_msg, register_class};
 use crate::app::app;
-use crate::config::{file_label, Kind};
+use crate::config::{file_label, Page};
 use crate::dpi::scale;
 use crate::localization::t;
 use crate::shell::*;
@@ -218,10 +218,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 ID_CANCEL => finish(None),
                 id if id >= ID_BROWSE0 => {
                     let field = ID_FIELD0 + (id - ID_BROWSE0);
-                    let picked = match app(|a| a.editor_kind) {
-                        Kind::Programs => pick_program(hwnd),
+                    let picked = match app(|a| a.editor_page) {
+                        Page::Favorites | Page::Programs => pick_program(hwnd),
                         // 文件連結：原本是資料夾就選資料夾，否則選檔案
-                        Kind::Documents => {
+                        Page::Documents => {
                             let current = field_text(hwnd, (field - ID_FIELD0) as usize)
                                 .unwrap_or_default();
                             if std::path::Path::new(&expand_env(&current)).is_dir() {
@@ -234,7 +234,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if let Some(path) = picked {
                         SetWindowTextW(GetDlgItem(hwnd, field), w(&path).as_ptr());
                         // 文件連結：選完之後，名稱直接改成檔案 / 資料夾的名稱
-                        if app(|a| a.editor_kind) == Kind::Documents {
+                        if app(|a| a.editor_page) == Page::Documents {
                             let name = w(&file_label(&path));
                             SetWindowTextW(GetDlgItem(hwnd, ID_FIELD0), name.as_ptr());
                         }

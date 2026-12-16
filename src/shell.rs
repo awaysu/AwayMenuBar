@@ -131,6 +131,35 @@ pub fn known_folder(id: &GUID) -> Option<String> {
     }
 }
 
+// ───────────── Shell 命名空間（shell:AppsFolder\… 這類不是檔案的項目） ─────────────
+
+/// 查詢 Shell 項目的資訊（`flags` 會加上 SHGFI_PIDL）。`path` 解析不了時回傳 None。
+pub unsafe fn shell_item_info(path: &str, flags: u32) -> Option<SHFILEINFOW> {
+    let mut pidl: *mut c_void = null_mut();
+    if SHParseDisplayName(w(path).as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0
+        || pidl.is_null()
+    {
+        return None;
+    }
+    let mut sfi: SHFILEINFOW = zeroed();
+    let ok = SHGetFileInfoW(
+        pidl as *const u16,
+        0,
+        &mut sfi,
+        size_of::<SHFILEINFOW>() as u32,
+        flags | SHGFI_PIDL,
+    );
+    CoTaskMemFree(pidl as *const c_void);
+    (ok != 0).then_some(sfi)
+}
+
+/// Shell 項目顯示的名稱（例如 shell:AppsFolder\MSEdge → Microsoft Edge）
+pub fn shell_display_name(path: &str) -> Option<String> {
+    let sfi = unsafe { shell_item_info(path, SHGFI_DISPLAYNAME)? };
+    let name = from_w(&sfi.szDisplayName);
+    (!name.is_empty()).then_some(name)
+}
+
 // ───────────── 登錄檔 ─────────────
 
 pub fn reg_get_string(root: HKEY, sub: &str, name: Option<&str>) -> Option<String> {

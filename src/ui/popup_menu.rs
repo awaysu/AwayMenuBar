@@ -80,7 +80,7 @@ struct Level {
     texts: Rc<Vec<Vec<u16>>>,
     /// 每個項目的 (y, 高度)，未扣除捲動量；常用列則是 (x, 寬度)
     rows: Rc<Vec<(i32, i32)>>,
-    /// 「常用」的橫向圖示列（1×10），不是直向選單
+    /// 「我的最愛」的橫向圖示列（1×10），不是直向選單
     dock: bool,
     /// 文字太長被省略的項目（滑鼠停留時顯示 Tooltip）
     truncated: Vec<bool>,
@@ -462,20 +462,28 @@ unsafe fn open_child(idx: usize, item: usize, select_first: bool) {
     }
 }
 
-/// 滑鼠右鍵：在可加入的程式項目旁開一個「加入常用 / 程式選單」的小選單
+/// 滑鼠右鍵：程式項目旁開「加入我的最愛 / 程式選單」的小選單；
+/// 我的最愛列上任何一格（含空格）都可以「新增 / 移除」
 unsafe fn open_context(idx: usize, item: usize) {
-    let target = with(|s| {
-        let it = s.levels.get(idx)?.items.get(item)?;
-        match &it.kind {
-            MenuItemKind::Launch(launch) if it.context != Context::None => {
-                Some((launch.clone(), it.context))
+    let menu = with(|s| {
+        let level = s.levels.get(idx)?;
+        let it = level.items.get(item)?;
+        let launch = match &it.kind {
+            MenuItemKind::Launch(launch) => Some(launch),
+            _ => None,
+        };
+        if level.dock {
+            return Some(super::menu_model::favorites_context_menu(launch));
+        }
+        match launch {
+            Some(launch) if it.context != Context::None => {
+                Some(super::menu_model::context_menu(launch, it.context))
             }
             _ => None,
         }
     })
     .flatten();
-    if let Some((target, context)) = target {
-        let menu = super::menu_model::context_menu(&target, context);
+    if let Some(menu) = menu {
         open_beside(idx, item, Rc::new(menu), false);
     }
 }
@@ -1279,9 +1287,20 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RBUTTONUP => {
             let pos = main_axis(hwnd, lp);
             let zone = metrics().zone;
-            if let Some((idx, Hit::Item(i))) =
-                with_level(hwnd, |idx, l| (idx, hit_test(l, pos, zone)))
-            {
+            // 我的最愛列：空格（不能點）也可以按右鍵新增
+            let hit = with_level(hwnd, |idx, l| {
+                let i = match hit_test(l, pos, zone) {
+                    Hit::Item(i) => Some(i),
+                    _ if l.dock => l
+                        .rows
+                        .iter()
+                        .position(|&(x, w)| pos + l.scroll >= x && pos + l.scroll < x + w),
+                    _ => None,
+                };
+                i.map(|i| (idx, i))
+            })
+            .flatten();
+            if let Some((idx, i)) = hit {
                 open_context(idx, i);
             }
             0

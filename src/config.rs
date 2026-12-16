@@ -9,14 +9,36 @@ use serde::{Deserialize, Serialize};
 /// 程式 / 文件選單最上面，使用者自己加的連結最多幾個
 pub const MAX_LINKS: usize = 10;
 /// 設定檔格式版本
-const VERSION: u32 = 5;
-/// 「常用」列顯示幾格（最後一格固定是「搜尋程式」）
+const VERSION: u32 = 6;
+/// 「我的最愛」列顯示幾格（最後一格固定是「搜尋程式」）
 pub const FREQUENT_SLOTS: usize = 10;
+/// 「我的最愛」最多幾個程式
+pub const MAX_FAVORITES: usize = FREQUENT_SLOTS - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Programs,
     Documents,
+}
+
+/// 「我的最愛與連結」設定視窗的頁面（也是三份可編輯清單）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Favorites,
+    Programs,
+    Documents,
+}
+
+impl Page {
+    pub const ALL: [Page; 3] = [Page::Favorites, Page::Programs, Page::Documents];
+
+    /// 這份清單最多幾項
+    pub fn max(self) -> usize {
+        match self {
+            Page::Favorites => MAX_FAVORITES,
+            Page::Programs | Page::Documents => MAX_LINKS,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -100,7 +122,7 @@ pub struct Config {
     /// 文件選單最上面的連結：檔案或資料夾（最多 `MAX_LINKS` 個）
     #[serde(default)]
     pub document_links: Vec<Item>,
-    /// 「常用」列的程式（使用者手動加入，依顯示順序）
+    /// 「我的最愛」列的程式（依顯示順序）
     #[serde(default)]
     pub pinned: Vec<Item>,
     /// 舊版的自訂類別，讀進來後轉成連結
@@ -218,6 +240,11 @@ impl Config {
             }
             push_links(&mut self.document_links, links);
         }
+        // 第 6 版：「我的最愛」還是空的（剛安裝、或從舊版升級）就先放 Windows 開始功能表的
+        // 「最常使用」，之後完全由使用者管理
+        if self.version < 6 && self.pinned.is_empty() {
+            self.pinned = crate::most_used::most_used(MAX_FAVORITES);
+        }
         self.version = VERSION;
     }
 
@@ -225,22 +252,12 @@ impl Config {
         self.dock == "taskbar"
     }
 
-    /// 「常用」列的內容（不含最後一格的「搜尋程式」）
+    /// 「我的最愛」列的內容（不含最後一格的「搜尋程式」）
     pub fn frequent(&self) -> Vec<Item> {
-        self.pinned.iter().take(FREQUENT_SLOTS - 1).cloned().collect()
+        self.pinned.iter().take(MAX_FAVORITES).cloned().collect()
     }
 
-    /// 加入「常用」；滿了就擠掉最早加入的
-    pub fn add_frequent(&mut self, item: Item) {
-        self.pinned.retain(|i| !i.same_target(&item));
-        self.pinned.push(item);
-        if self.pinned.len() > FREQUENT_SLOTS - 1 {
-            self.pinned.remove(0);
-        }
-        self.save();
-    }
-
-    /// 在常用列上拖曳換位置後：`order` 是常用列目前的順序
+    /// 在我的最愛列上拖曳換位置後：`order` 是目前的順序
     pub fn reorder_frequent(&mut self, order: Vec<Item>) {
         self.pinned = order;
         self.save();
@@ -251,18 +268,34 @@ impl Config {
         self.save();
     }
 
-    /// 加入程式 / 文件連結。已經有同一個目標就不重複加；滿了回傳 false。
-    pub fn add_link(&mut self, kind: Kind, item: Item) -> bool {
-        let links = self.links_mut(kind);
-        if links.iter().any(|i| i.same_target(&item)) {
+    /// 加入某一份清單。已經有同一個目標就不重複加；滿了回傳 false。
+    pub fn add_to(&mut self, page: Page, item: Item) -> bool {
+        let list = self.list_mut(page);
+        if list.iter().any(|i| i.same_target(&item)) {
             return true;
         }
-        if links.len() >= MAX_LINKS {
+        if list.len() >= page.max() {
             return false;
         }
-        links.push(item);
+        list.push(item);
         self.save();
         true
+    }
+
+    pub fn list(&self, page: Page) -> &Vec<Item> {
+        match page {
+            Page::Favorites => &self.pinned,
+            Page::Programs => &self.program_links,
+            Page::Documents => &self.document_links,
+        }
+    }
+
+    pub fn list_mut(&mut self, page: Page) -> &mut Vec<Item> {
+        match page {
+            Page::Favorites => &mut self.pinned,
+            Page::Programs => &mut self.program_links,
+            Page::Documents => &mut self.document_links,
+        }
     }
 
     pub fn remove_link(&mut self, kind: Kind, item: &Item) {
